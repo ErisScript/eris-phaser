@@ -24,6 +24,8 @@ import {
   wgpuDrawCallCount,
   wgpuResetDrawCallCount,
   wgpuWindowOpen,
+  wgpuIsWeb,
+  wgpuWebSetFrame,
   wgpuWindowClose,
   wgpuWindowIsOpen,
   wgpuWindowPoll,
@@ -1277,6 +1279,16 @@ export class Game {
   }
 
   run(): void {
+    if (wgpuIsWeb()) {
+      // Web: cannot block. Register the per-frame callback (requestAnimationFrame) and return.
+      if (this.startWeb()) {
+        const g = this;
+        wgpuWebSetFrame((dtMs: float64): int => {
+          return g.stepWebFrame(dtMs);
+        });
+      }
+      return;
+    }
     if (!wgpuWindowOpen(this.config.title, this.config.width, this.config.height, false)) {
       this.runHeadless(60);
       return;

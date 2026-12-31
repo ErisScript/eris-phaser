@@ -695,26 +695,18 @@ class SurvivorScene extends Scene {
 
 
 let gWebGames: Game[] = [];
-let gLastDraws: int = 0;
 
-export function web_init(): int {
-  if (gWebGames.length > 0) { return 0; }
+// Identical entry point for desktop and Web: `Game.run()` blocks on desktop and, on the Web,
+// registers the per-frame callback (driven by requestAnimationFrame) and returns immediately.
+function main(): void {
   const cfg = new GameConfig(W, H);
   cfg.addScene(new SurvivorScene());
-  cfg.title = "ErisScript — Vampire Survivors-style Horde Demo (eris-phaser v0.3.0 Web)";
+  cfg.title = "ErisScript — Vampire Survivors-style Horde Demo (eris-phaser v0.3.0)";
   cfg.gravityY = 0.0;
   cfg.backgroundColor = 0x090d16;
   const g = new Game(cfg);
-  g.startWeb();
   gWebGames.push(g);
-  return 0;
-}
-
-export function web_frame(dtMs: float64): int {
-  if (gWebGames.length === 0) { web_init(); }
-  if (gWebGames.length === 0) { return 0; }
-  gLastDraws = gWebGames[0].stepWebFrame(dtMs);
-  return gLastDraws;
+  g.run();
 }
 
 export function web_entity_count(): int {
@@ -722,7 +714,7 @@ export function web_entity_count(): int {
 }
 
 export function web_draw_calls(): int {
-  return gLastDraws;
+  return gWebGames.length > 0 ? gWebGames[0].lastDrawCalls() : 0;
 }
 
-function main(): void {}
+main();

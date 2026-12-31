@@ -158,3 +158,8 @@ python3 -m http.server 8080 --directory web
 ## ライセンス
 
 MIT
+
+### Same code on desktop and Web
+
+`game.run()` blocks on desktop and, on the Web, registers the frame callback and returns (see `examples/web_survivors_demo.ers`).
+Requires eris-wgpu 0.4.0 and ErisScript >= v1.4.3.
