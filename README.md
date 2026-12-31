@@ -145,6 +145,16 @@ LD_LIBRARY_PATH="$WGPU_PKG_DIR/prebuilt/linux-x86_64" /tmp/phaser4_showcase out.
 - `src/png.ers` — 純 ErisScript PNG エンコーダ / デコーダ
 - `src/lib.ers` — 公開エクスポート一式
 
+## Web 対応（WebAssembly + WebGPU / Canvas2D）
+
+`eris-phaser` v0.3.0 は `Game.startWeb()` / `Game.stepWebFrame(deltaMs)` / `Game.stopWeb()` により、ブラウザの `requestAnimationFrame` ループでそのまま動作します。
+
+```bash
+bash scripts/build-web.sh          # -> web/survivors_demo.wasm (1,348 entities)
+node web/test_web.mjs              # Node.js 自動テスト
+python3 -m http.server 8080 --directory web
+```
+
 ## ライセンス
 
 MIT

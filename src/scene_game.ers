@@ -1228,6 +1228,54 @@ export class Game {
     }
   }
 
+  webRunning: bool = false;
+
+  startWeb(): bool {
+    const opened = wgpuWindowOpen(this.config.title, this.config.width, this.config.height, false);
+    this.webRunning = opened;
+    return opened;
+  }
+
+  stepWebFrame(deltaMs: float64): int {
+    let dt = deltaMs;
+    if (dt < 1.0) { dt = 1.0; }
+    if (dt > 100.0) { dt = 100.0; }
+    if (this.webRunning) {
+      if (!wgpuWindowPoll()) {
+        this.webRunning = false;
+        return 0;
+      }
+      const evCount = wgpuWindowEventCount();
+      for (let i = 0; i < this.scene.order.length; i++) {
+        const s = this.scene.getScene(this.scene.order[i]);
+        if (s !== null && s.active && !s.sleeping) {
+          s.input.beginFrame();
+          for (let e = 0; e < evCount; e++) {
+            s.input.handleWgpuEvent(
+              wgpuWindowEventType(e),
+              wgpuWindowEventA(e),
+              wgpuWindowEventB(e),
+              s.children.list,
+              s.cameras.main
+            );
+          }
+        }
+      }
+    }
+    const calls = this.stepFrame(dt);
+    if (this.webRunning) {
+      wgpuWindowPresent(this.renderer.mainTexId);
+    }
+    return calls;
+  }
+
+  stopWeb(): void {
+    if (this.webRunning) {
+      wgpuWindowClose();
+      this.webRunning = false;
+    }
+  }
+
   run(): void {
     if (!wgpuWindowOpen(this.config.title, this.config.width, this.config.height, false)) {
       this.runHeadless(60);

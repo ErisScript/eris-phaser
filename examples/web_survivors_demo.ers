@@ -1,0 +1,728 @@
+// examples/phaser4_showcase.ers — Vampire Survivors-style Horde Survival Showcase on eris-phaser v0.2.0 (eris-wgpu).
+// Demonstrates authentic `class SurvivorScene extends Scene`, `this.add.*`, `this.physics.add.*`,
+// `this.sound.*`, `this.lights.*`, `this.cameras.main.*`, `this.tweens.*`, and 1,348+ live entities
+// rendered via Phaser 4-style SpriteGPULayer (1 GPU draw call per layer) + TilemapGPULayer (1 draw call).
+//
+// Usage:
+//   phaser4_showcase <out.png>   -> renders 60 frames headlessly on Vulkan & saves PNG
+//   phaser4_showcase             -> opens interactive OS window (falls back to headless)
+
+import {
+  ERIS_PHASER_VERSION,
+  GameConfig,
+  Game,
+  Scene,
+  GameObject,
+  NoiseData,
+  GpuSpriteLayerData,
+  GpuSpriteMember,
+  ParticleData,
+  GraphicsData,
+  Tileset,
+  createTilemapFrom2D,
+  NOISE_SIMPLEX_2D,
+  BLEND_SCREEN,
+  BLEND_ADD,
+  TAU,
+  colorFromHex,
+  colorFromHexA,
+  RandomDataGenerator,
+  synthCoin,
+  synthJump,
+  synthTone,
+  floorInt,
+} from "../src/lib.ers";
+
+const W: int = 800;
+const H: int = 512;
+const ENEMY_COUNT: int = 1000;
+const GEM_COUNT: int = 260;
+const PROJ_COUNT: int = 80;
+const TOME_COUNT: int = 8;
+const TOTAL_ENTITIES: int = ENEMY_COUNT + GEM_COUNT + PROJ_COUNT + TOME_COUNT; // 1,348
+
+class SurvivorScene extends Scene {
+  hero: GameObject? = null;
+  enemyLayer: GameObject? = null;
+  gemLayer: GameObject? = null;
+  projLayer: GameObject? = null;
+  fxGfx: GameObject? = null;
+  sparks: GameObject? = null;
+  auraRing: GameObject? = null;
+  auraFill: GameObject? = null;
+  killsText: GameObject? = null;
+  timerText: GameObject? = null;
+  xpFill: GameObject? = null;
+  statsText: GameObject? = null;
+  rng: RandomDataGenerator = new RandomDataGenerator(20261230);
+
+  kills: int = 1482;
+  elapsedSec: float64 = 224.0;
+  heroX: float64 = 400.0;
+  heroY: float64 = 276.0;
+  enemyHp: int[] = [];
+  enemyFlash: float64[] = [];
+  enemySpeed: float64[] = [];
+  enemyKind: int[] = [];
+  projLife: float64[] = [];
+  projKind: int[] = [];
+  xpProgress: float64 = 0.72;
+  frameIdx: int = 0;
+
+  constructor() {
+    super("SurvivorScene");
+  }
+
+  preload(): void {
+    // 1. Gothic dungeon tileset (4x 32x32 tiles in 1 row)
+    this.textures.createTilesetTexture("dungeon_tiles", 32, 4, (tex, idx, ox, oy, sz): void => {
+      for (let y = 0; y < sz; y++) {
+        for (let x = 0; x < sz; x++) {
+          const edge = (x === 0 || y === 0 || x === sz - 1 || y === sz - 1);
+          const hash = ((x * 37 + y * 17 + idx * 53) & 15);
+          if (idx === 0) {
+            // Dark slate cobblestone floor
+            const grout = ((y % 16) === 0) || (((x + (y >= 16 ? 8 : 0)) % 16) === 0);
+            if (grout) { tex.setPixel(ox + x, oy + y, 13, 17, 29, 255); }
+            else {
+              const v = hash > 12 ? 4 : (hash < 3 ? -3 : 0);
+              tex.setPixel(ox + x, oy + y, 27 + v, 32 + v, 48 + v, 255);
+            }
+          } else if (idx === 1) {
+            // Mossy cracked dungeon tile
+            const grout = ((y % 16) === 0) || (((x + (y >= 16 ? 12 : 4)) % 16) === 0);
+            if (grout) { tex.setPixel(ox + x, oy + y, 14, 22, 24, 255); }
+            else if (hash === 1 || hash === 6 || (x < 6 && y < 6 && hash > 8)) {
+              tex.setPixel(ox + x, oy + y, 26, 52, 44, 255);
+            } else {
+              tex.setPixel(ox + x, oy + y, 24, 30, 44, 255);
+            }
+          } else if (idx === 2) {
+            // Ornate arcane floor tile
+            const dx = Math.abs(x - 16);
+            const dy = Math.abs(y - 16);
+            if (edge) { tex.setPixel(ox + x, oy + y, 36, 40, 62, 255); }
+            else if (dx + dy === 10 || (dx === 1 && dy < 7) || (dy === 1 && dx < 7)) {
+              tex.setPixel(ox + x, oy + y, 54, 48, 86, 255);
+            } else {
+              tex.setPixel(ox + x, oy + y, 26, 28, 46, 255);
+            }
+          } else {
+            // Thick crypt wall border
+            if (edge || (y % 8 === 0)) { tex.setPixel(ox + x, oy + y, 12, 13, 24, 255); }
+            else if (y < 4) { tex.setPixel(ox + x, oy + y, 64, 58, 92, 255); }
+            else {
+              const v = hash > 10 ? 5 : 0;
+              tex.setPixel(ox + x, oy + y, 42 + v, 40 + v, 64 + v, 255);
+            }
+          }
+        }
+      }
+    });
+
+    // 2. Hero Survivor sprite (28x32)
+    const heroTex = this.textures.createCanvas("hero_vs", 28, 32);
+    for (let y = 0; y < 32; y++) {
+      for (let x = 0; x < 28; x++) {
+        const dx = x - 14;
+        // Shadow
+        if (y >= 27 && y <= 31 && dx * dx * 0.5 + (y - 29) * (y - 29) < 36.0) {
+          heroTex.setPixel(x, y, 0, 0, 0, 140);
+        } else if (y >= 2 && y <= 10 && dx * dx + (y - 6) * (y - 6) <= 22) {
+          // Hood / head + bright silver rim
+          if (y >= 5 && y <= 7 && Math.abs(dx) <= 3) {
+            heroTex.setPixel(x, y, 254, 243, 199, 255); // face glow
+          } else if (y === 2 || Math.abs(dx) >= 4) {
+            heroTex.setPixel(x, y, 255, 255, 255, 255);
+          } else {
+            heroTex.setPixel(x, y, 225, 29, 72, 255);
+          }
+        } else if (y >= 10 && y <= 26) {
+          const halfW = 5 + (((y - 10) * 6) / 16);
+          if (Math.abs(dx) <= halfW) {
+            if (Math.abs(dx) === halfW || y === 26) {
+              heroTex.setPixel(x, y, 255, 255, 255, 255); // crisp silhouette outline
+            } else if (Math.abs(dx) <= 2 && y >= 11 && y <= 22) {
+              heroTex.setPixel(x, y, 251, 191, 36, 255); // gold tabard
+            } else if (y >= 11 && y <= 15 && Math.abs(dx) <= 5) {
+              heroTex.setPixel(x, y, 226, 232, 240, 255); // shoulder armor
+            } else {
+              heroTex.setPixel(x, y, 244, 63, 94, 255); // crimson cloak
+            }
+          }
+        }
+      }
+    }
+    heroTex.upload();
+
+    // 3. Enemies spritesheet: 5 distinct 16x16 horde archetypes in 1 texture = 1 draw call!
+    //   Frame 0: Bone Skeleton  Frame 1: Crimson Bat  Frame 2: Toxic Slime
+    //   Frame 3: Spectral Wraith Frame 4: Elite Dark Knight
+    const enTex = this.textures.createCanvas("enemies_sheet", 80, 16);
+    for (let f = 0; f < 5; f++) {
+      const ox = f * 16;
+      for (let y = 0; y < 16; y++) {
+        for (let x = 0; x < 16; x++) {
+          const dx = x - 8;
+          const dy = y - 8;
+          if (f === 0) {
+            // Skeleton (ivory skull + ribcage + dark eye sockets)
+            if (y >= 2 && y <= 7 && dx * dx + (y - 5) * (y - 5) <= 13) {
+              if (y === 5 && (x === 6 || x === 10)) { enTex.setPixel(ox + x, y, 20, 10, 24, 255); }
+              else { enTex.setPixel(ox + x, y, 241, 245, 249, 255); }
+            } else if (y >= 8 && y <= 14 && Math.abs(dx) <= 3 && ((y % 2 === 0) || Math.abs(dx) === 3 || Math.abs(dx) === 0)) {
+              enTex.setPixel(ox + x, y, 203, 213, 225, 255);
+            }
+          } else if (f === 1) {
+            // Crimson Vampire Bat (spread wings + glowing eyes)
+            const wing = (Math.abs(dx) >= 2 && Math.abs(dx) <= 7 && y >= 4 && y <= 10 && (y - 4) <= (8 - Math.abs(dx)) + 2);
+            const body = (dx * dx + dy * dy <= 7);
+            if (y === 7 && (x === 7 || x === 9)) { enTex.setPixel(ox + x, y, 254, 240, 138, 255); }
+            else if (body) { enTex.setPixel(ox + x, y, 190, 18, 60, 255); }
+            else if (wing) { enTex.setPixel(ox + x, y, 244, 63, 94, 255); }
+          } else if (f === 2) {
+            // Toxic Emerald Slime (dome + highlight + cute dark eyes)
+            const d2 = dx * dx + (y - 10) * (y - 10) * 1.3;
+            if (y >= 5 && y <= 13 && d2 <= 32.0) {
+              if (y === 9 && (x === 6 || x === 10)) { enTex.setPixel(ox + x, y, 6, 40, 28, 255); }
+              else if (x >= 5 && x <= 7 && y >= 6 && y <= 7) { enTex.setPixel(ox + x, y, 167, 243, 208, 255); }
+              else { enTex.setPixel(ox + x, y, 16, 185, 129, 255); }
+            }
+          } else if (f === 3) {
+            // Spectral Wraith (glowing violet/cyan floating cloak)
+            const halfW = 3 + ((y - 2) / 3);
+            if (y >= 2 && y <= 13 && Math.abs(dx) <= halfW && !(y === 13 && ((x & 1) === 0))) {
+              if (y === 6 && (x === 6 || x === 10)) { enTex.setPixel(ox + x, y, 103, 232, 249, 255); }
+              else { enTex.setPixel(ox + x, y, 139, 92, 246, 255); }
+            }
+          } else {
+            // Elite Armored Knight (purple/gold horned helm + crimson visor)
+            const inBody = (y >= 3 && y <= 14 && Math.abs(dx) <= 5);
+            const horn = (y >= 1 && y <= 3 && (Math.abs(dx) === 4 || Math.abs(dx) === 5));
+            if (y === 6 && Math.abs(dx) <= 2) { enTex.setPixel(ox + x, y, 251, 113, 133, 255); }
+            else if (horn) { enTex.setPixel(ox + x, y, 251, 191, 36, 255); }
+            else if (inBody) {
+              if (Math.abs(dx) === 5 || y === 3 || y === 14) { enTex.setPixel(ox + x, y, 251, 191, 36, 255); }
+              else { enTex.setPixel(ox + x, y, 76, 29, 149, 255); }
+            }
+          }
+        }
+      }
+      enTex.addFrame(`${f}`, ox, 0, 16, 16);
+    }
+    enTex.upload();
+
+    // 4. XP Gems spritesheet (3 frames x 12x12: blue, emerald, gold diamond)
+    const gemTex = this.textures.createCanvas("gems_sheet", 36, 12);
+    for (let f = 0; f < 3; f++) {
+      const ox = f * 12;
+      for (let y = 0; y < 12; y++) {
+        for (let x = 0; x < 12; x++) {
+          const d = Math.abs(x - 6) + Math.abs(y - 6);
+          if (d <= 4) {
+            const core = d <= 1;
+            if (f === 0) {
+              if (core) { gemTex.setPixel(ox + x, y, 224, 242, 254, 255); }
+              else { gemTex.setPixel(ox + x, y, 56, 189, 248, 255); }
+            } else if (f === 1) {
+              if (core) { gemTex.setPixel(ox + x, y, 209, 250, 229, 255); }
+              else { gemTex.setPixel(ox + x, y, 52, 211, 153, 255); }
+            } else {
+              if (core) { gemTex.setPixel(ox + x, y, 254, 249, 195, 255); }
+              else { gemTex.setPixel(ox + x, y, 251, 191, 36, 255); }
+            }
+          }
+        }
+      }
+      gemTex.addFrame(`${f}`, ox, 0, 12, 12);
+    }
+    gemTex.upload();
+
+    // 5. Weapons & Projectiles spritesheet (3 frames x 16x16: fireball, arcane bolt, holy tome)
+    const projTex = this.textures.createCanvas("proj_sheet", 48, 16);
+    for (let f = 0; f < 3; f++) {
+      const ox = f * 16;
+      for (let y = 0; y < 16; y++) {
+        for (let x = 0; x < 16; x++) {
+          const dx = x - 8;
+          const dy = y - 8;
+          const d2 = dx * dx + dy * dy;
+          if (f === 0) {
+            // Blazing Fireball
+            if (d2 <= 9) { projTex.setPixel(ox + x, y, 254, 249, 195, 255); }
+            else if (d2 <= 25) { projTex.setPixel(ox + x, y, 249, 115, 22, 255); }
+            else if (d2 <= 38) { projTex.setPixel(ox + x, y, 220, 38, 38, 190); }
+          } else if (f === 1) {
+            // Arcane Wand Bolt
+            if (d2 <= 7) { projTex.setPixel(ox + x, y, 255, 255, 255, 255); }
+            else if (d2 <= 22) { projTex.setPixel(ox + x, y, 34, 211, 238, 255); }
+            else if (d2 <= 36) { projTex.setPixel(ox + x, y, 59, 130, 246, 170); }
+          } else {
+            // Orbiting Holy Tome (gold-rimmed glowing book)
+            if (Math.abs(dx) <= 5 && Math.abs(dy) <= 6) {
+              if (Math.abs(dx) === 5 || Math.abs(dy) === 6) {
+                projTex.setPixel(ox + x, y, 251, 191, 36, 255);
+              } else if (dx === 0) {
+                projTex.setPixel(ox + x, y, 254, 243, 199, 255);
+              } else {
+                projTex.setPixel(ox + x, y, 244, 63, 94, 255);
+              }
+            }
+          }
+        }
+      }
+      projTex.addFrame(`${f}`, ox, 0, 16, 16);
+    }
+    projTex.upload();
+
+    // Synthesize audio via SoundManager (default 22050 Hz)
+    this.sound.add("hit", synthTone(320.0, 0.06));
+    this.sound.add("gem", synthCoin());
+    this.sound.add("levelup", synthJump());
+  }
+
+  create(): void {
+    // 1. Gothic dungeon floor (TilemapGPULayer = 400 tiles in 1 draw call!)
+    const mapRows: int[][] = [];
+    for (let r = 0; r < 16; r++) {
+      const row: int[] = [];
+      for (let c = 0; c < 25; c++) {
+        if (r === 0 || r === 15 || c === 0 || c === 24) {
+          row.push(4);
+        } else if ((r + c) % 7 === 0) {
+          row.push(3);
+        } else if (((r * 13 + c * 29) & 7) === 0) {
+          row.push(2);
+        } else {
+          row.push(1);
+        }
+      }
+      mapRows.push(row);
+    }
+    const tilemap = createTilemapFrom2D(mapRows, 32, 32);
+    const tileset = new Tileset("dungeon", "dungeon_tiles", 32, 32, 4);
+    const mapLayer = tilemap.createGPULayer(this.add, tileset, 0.0, 0.0).setDepth(-50.0);
+    mapLayer.setLighting(true);
+
+    // 2. Drifting gothic mist (Phaser 4-style Noise)
+    const mist = this.add.noise(W * 0.5, H * 0.5, W * 1.0, H * 1.0, NOISE_SIMPLEX_2D)
+      .setDepth(-40.0)
+      .setBlendMode(BLEND_SCREEN);
+    const mistRaw = mist.noise;
+    if (mistRaw !== null) {
+      const mistN: NoiseData = mistRaw;
+      mistN.scale = 4.6;
+      mistN.octaves = 3;
+      mistN.speed = 0.4;
+      mistN.colorA = colorFromHexA(0x0b0f19, 0.0);
+      mistN.colorB = colorFromHexA(0x4c1d95, 0.16);
+    }
+
+    // 3. Sacred Garlic Aura around the hero
+    const auraFill = this.add.circle(this.heroX, this.heroY, 74.0, 0xf43f5e, 0.11).setDepth(2.0);
+    const auraRing = this.add.circle(this.heroX, this.heroY, 74.0, 0x000000, 0.0).setDepth(3.0);
+    auraRing.setStrokeStyle(2.0, 0xfda4af, 0.65);
+    this.auraFill = auraFill;
+    this.auraRing = auraRing;
+    this.tweens.add(auraRing, "scaleX", 1.08, 900.0, "Sine.InOut", true, -1);
+    this.tweens.add(auraRing, "scaleY", 1.08, 900.0, "Sine.InOut", true, -1);
+
+    // 4. XP Gems SpriteGPULayer (260 gems = 1 SINGLE draw call!)
+    const gemLayer = this.add.spriteGPULayer("gems_sheet").setDepth(4.0);
+    const gemRaw = gemLayer.gpuSprites;
+    if (gemRaw !== null) {
+      const gl: GpuSpriteLayerData = gemRaw;
+      for (let i = 0; i < GEM_COUNT; i++) {
+        const ang = this.rng.realInRange(0.0, TAU);
+        const rad = this.rng.realInRange(65.0, 390.0);
+        const gx = this.heroX + Math.cos(ang) * rad * 1.15;
+        const gy = this.heroY + Math.sin(ang) * rad * 0.72;
+        const m = gl.addSimple(gx, gy, this.rng.realInRange(0.85, 1.25), 0xffffff, 0.95);
+        const kind = i % 10 === 0 ? 2 : (i % 3 === 0 ? 1 : 0);
+        m.frameName = `${kind}`;
+        m.phase = this.rng.realInRange(0.0, TAU);
+        m.pulseSpeed = this.rng.realInRange(2.0, 5.0);
+      }
+    }
+    this.gemLayer = gemLayer;
+
+    // 5. Horde Enemies SpriteGPULayer (1,000 live enemies = 1 SINGLE draw call!)
+    const enemyLayer = this.add.spriteGPULayer("enemies_sheet").setDepth(8.0);
+    const enemyRaw = enemyLayer.gpuSprites;
+    if (enemyRaw !== null) {
+      const el: GpuSpriteLayerData = enemyRaw;
+      for (let i = 0; i < ENEMY_COUNT; i++) {
+        const ang = this.rng.realInRange(0.0, TAU);
+        // Swarm ring right outside the hero's defensive perimeter out to the arena edges
+        const rad = 112.0 + Math.pow(this.rng.realInRange(0.0, 1.0), 0.78) * 320.0;
+        const ex = this.heroX + Math.cos(ang) * rad * 1.28;
+        const ey = this.heroY + Math.sin(ang) * rad * 0.76;
+        const kindRoll = i % 20;
+        let kind = 0;
+        let spd = 28.0;
+        let hp = 2;
+        let sc = 1.05;
+        if (kindRoll < 7) { kind = 0; spd = 26.0; hp = 2; sc = 1.05; }      // Skeleton
+        else if (kindRoll < 12) { kind = 1; spd = 44.0; hp = 1; sc = 1.0; } // Crimson Bat
+        else if (kindRoll < 16) { kind = 2; spd = 20.0; hp = 3; sc = 1.0; } // Toxic Slime
+        else if (kindRoll < 19) { kind = 3; spd = 34.0; hp = 2; sc = 1.1; } // Spectral Wraith
+        else { kind = 4; spd = 18.0; hp = 5; sc = 1.35; }                   // Elite Knight
+
+        const m = el.addSimple(ex, ey, sc, 0xffffff, 1.0);
+        m.frameName = `${kind}`;
+        this.enemyKind.push(kind);
+        this.enemySpeed.push(spd + this.rng.realInRange(-5.0, 8.0));
+        this.enemyHp.push(hp);
+        this.enemyFlash.push(0.0);
+      }
+    }
+    this.enemyLayer = enemyLayer;
+
+    // 6. Active Projectiles + Orbiting Holy Tomes SpriteGPULayer (88 sprites = 1 SINGLE draw call!)
+    const projLayer = this.add.spriteGPULayer("proj_sheet").setDepth(11.0).setBlendMode(BLEND_ADD);
+    const projRaw = projLayer.gpuSprites;
+    if (projRaw !== null) {
+      const pl: GpuSpriteLayerData = projRaw;
+      // 8 Orbiting Holy Tomes
+      for (let t = 0; t < TOME_COUNT; t++) {
+        const ang = ((t * 1.0) / (TOME_COUNT * 1.0)) * TAU;
+        const m = pl.addSimple(this.heroX + Math.cos(ang) * 96.0, this.heroY + Math.sin(ang) * 96.0, 1.35, 0xffffff, 1.0);
+        m.frameName = "2";
+        m.phase = ang;
+        this.projKind.push(2);
+        this.projLife.push(999.0);
+      }
+      // 80 Fireballs & Arcane Bolts radiating into the swarm
+      for (let p = 0; p < PROJ_COUNT; p++) {
+        const ang = this.rng.realInRange(0.0, TAU);
+        const dist = this.rng.realInRange(28.0, 260.0);
+        const isFire = (p % 2) === 0;
+        const spd = isFire ? 175.0 : 240.0;
+        const m = pl.addSimple(this.heroX + Math.cos(ang) * dist, this.heroY + Math.sin(ang) * dist, isFire ? 1.15 : 1.0, 0xffffff, 1.0);
+        m.frameName = isFire ? "0" : "1";
+        m.vx = Math.cos(ang) * spd;
+        m.vy = Math.sin(ang) * spd;
+        m.rotation = ang;
+        this.projKind.push(isFire ? 0 : 1);
+        this.projLife.push(this.rng.realInRange(0.25, 1.35));
+      }
+    }
+    this.projLayer = projLayer;
+
+    // 7. Dynamic Lightning & Slash Arcs (Graphics)
+    this.fxGfx = this.add.graphics().setDepth(12.0);
+
+    // 8. Hero Survivor Sprite + HP Bar
+    const hero = this.physics.add.sprite(this.heroX, this.heroY, "hero_vs").setDepth(15.0).setScale(1.2);
+    hero.setCollideWorldBounds(true);
+    hero.setImmovable(true);
+    this.hero = hero;
+    this.add.rectangle(this.heroX, this.heroY + 26.0, 38.0, 5.0, 0x0f172a, 0.9).setDepth(16.0);
+    this.add.rectangle(this.heroX - 4.0, this.heroY + 26.0, 28.0, 3.0, 0xf43f5e, 1.0).setDepth(17.0);
+
+    // 9. Hit Spark Particles
+    const sparks = this.add.particles(this.heroX, this.heroY, 0xfef08a).setDepth(14.0);
+    const spRaw = sparks.particles;
+    if (spRaw !== null) {
+      const sp: ParticleData = spRaw;
+      sp.gravityY = 40.0;
+      sp.speedMin = 40.0;
+      sp.speedMax = 150.0;
+      sp.lifespanSec = 0.65;
+      sp.sizeStart = 5.0;
+      sp.sizeEnd = 1.0;
+      sp.emitting = true;
+      sp.rateMs = 45.0;
+      sp.emitAt(this.heroX + 90.0, this.heroY - 40.0, 14);
+      sp.emitAt(this.heroX - 110.0, this.heroY + 35.0, 14);
+    }
+    this.sparks = sparks;
+
+    // 10. Dynamic Lights (ambient + hero torch + 4 corner braziers + cone beam)
+    this.lights.enable().setAmbientColor(0x8a8aa8);
+    this.lights.addLight(this.heroX, this.heroY, 260.0, 0xffedd5, 1.45);
+    this.lights.addConeLight(this.heroX, this.heroY, 280.0, 0xfde68a, 1.25, 0.0, 0.25, 0.65);
+    this.lights.addLight(32.0, 32.0, 180.0, 0xf97316, 1.3);
+    this.lights.addLight(W - 32.0, 32.0, 180.0, 0xf97316, 1.3);
+    this.lights.addLight(32.0, H - 32.0, 180.0, 0xf97316, 1.3);
+    this.lights.addLight(W - 32.0, H - 32.0, 180.0, 0xf97316, 1.3);
+
+    // 11. Camera Vignette Filter
+    this.cameras.main.filters.addVignette(0.55, 0.36);
+
+    // 12. Authentic Vampire Survivors HUD (strictly ASCII for 5x7 font)
+    // Top full-width XP bar
+    this.add.rectangle(W * 0.5, 13.0, 784.0, 14.0, 0x090d16, 0.92).setRounded(4.0).setDepth(50.0)
+      .setStrokeStyle(1.0, 0x334155, 0.9);
+    const xpFill = this.add.rectangle(10.0, 13.0, 560.0, 10.0, 0x38bdf8, 0.96).setOrigin(0.0, 0.5).setRounded(3.0).setDepth(51.0);
+    this.xpFill = xpFill;
+    this.add.text(742.0, 9.0, "LV 14", 9.0, 0xfef08a).setDepth(52.0);
+
+    // Top-left dark telemetry card
+    const hud = this.add.rectangle(206.0, 54.0, 396.0, 54.0, 0x090d16, 0.88).setRounded(8.0).setDepth(50.0);
+    hud.setStrokeStyle(1.5, 0x334155, 0.92);
+    this.add.text(20.0, 34.0, "ERIS-PHASER V0.3 - WEB HORDE DEMO", 9.5, 0xf8fafc).setDepth(51.0);
+    this.statsText = this.add.text(20.0, 50.0, `${TOTAL_ENTITIES} ENTITIES - 3 GPU LAYERS (1 DRAW EACH)`, 8.5, 0x38bdf8).setDepth(51.0);
+    this.add.text(20.0, 64.0, "CLASS SCENE + PHYSICS + LIGHTS + AUDIO", 8.0, 0xfda4af).setDepth(51.0);
+
+    // Top-center survival clock pill
+    this.add.rectangle(466.0, 42.0, 94.0, 28.0, 0x090d16, 0.9).setRounded(6.0).setDepth(50.0)
+      .setStrokeStyle(1.0, 0x475569, 0.9);
+    this.timerText = this.add.text(440.0, 37.0, "03:45", 11.5, 0xffffff).setDepth(51.0);
+
+    // Top-right Kills + Version badge
+    this.add.rectangle(626.0, 42.0, 118.0, 28.0, 0x090d16, 0.9).setRounded(6.0).setDepth(50.0)
+      .setStrokeStyle(1.0, 0x475569, 0.9);
+    this.killsText = this.add.text(578.0, 38.0, `KILLS ${this.kills}`, 8.5, 0xfef08a).setDepth(51.0);
+
+    const badge = this.add.rectangle(742.0, 42.0, 100.0, 28.0, 0xf43f5e, 0.94).setRounded(6.0).setDepth(50.0);
+    badge.setStrokeStyle(1.0, 0xfda4af, 0.85);
+    this.add.text(702.0, 38.0, `V${ERIS_PHASER_VERSION} OK`, 8.5, 0xffffff).setDepth(51.0);
+
+    // Bottom-left compact weapon slot strip
+    const wColors: int[] = [0xf97316, 0x22d3ee, 0xf43f5e, 0xfbbf24, 0xa855f7];
+    const wLabels: string[] = ["F", "W", "T", "A", "L"];
+    for (let i = 0; i < 5; i++) {
+      const sx = 24.0 + i * 32.0;
+      this.add.rectangle(sx, H - 24.0, 26.0, 26.0, 0x090d16, 0.88).setRounded(5.0).setDepth(50.0)
+        .setStrokeStyle(1.5, wColors[i], 0.9);
+      this.add.text(sx - 4.0, H - 28.0, wLabels[i], 9.0, wColors[i]).setDepth(51.0);
+    }
+
+    this.sound.play("gem", 0.5);
+  }
+
+  update(time: float64, delta: float64): void {
+    const dt = delta * 0.001;
+    this.frameIdx += 1;
+    this.elapsedSec = this.elapsedSec + dt;
+    const tSec = time * 0.001;
+
+    // Interactive keyboard movement (WASD / Arrow keys)
+    const moveSpd = 155.0 * dt;
+    if (this.input.keyboard.isKeyDown(132) || this.input.keyboard.isKeyDown(65)) { this.heroX = this.heroX - moveSpd; }
+    if (this.input.keyboard.isKeyDown(133) || this.input.keyboard.isKeyDown(68)) { this.heroX = this.heroX + moveSpd; }
+    if (this.input.keyboard.isKeyDown(134) || this.input.keyboard.isKeyDown(87)) { this.heroY = this.heroY - moveSpd; }
+    if (this.input.keyboard.isKeyDown(135) || this.input.keyboard.isKeyDown(83)) { this.heroY = this.heroY + moveSpd; }
+    if (this.heroX < 40.0) { this.heroX = 40.0; }
+    if (this.heroX > (W - 40) * 1.0) { this.heroX = (W - 40) * 1.0; }
+    if (this.heroY < 80.0) { this.heroY = 80.0; }
+    if (this.heroY > (H - 40) * 1.0) { this.heroY = (H - 40) * 1.0; }
+    const hObj = this.hero;
+    if (hObj !== null) {
+      hObj.setPosition(this.heroX, this.heroY);
+    }
+    if (this.lights.lights.length > 0) {
+      this.lights.lights[0].setPosition(this.heroX, this.heroY);
+    }
+    if (this.lights.lights.length > 1) {
+      this.lights.lights[1].setPosition(this.heroX, this.heroY);
+    }
+
+    // Slowly rotate the cone beam light
+    if (this.lights.lights.length > 1) {
+      this.lights.lights[1].setCone(tSec * 0.8, 0.25, 0.65);
+    }
+
+    // Animate Garlic Aura fill pulse
+    const afRaw = this.auraFill;
+    if (afRaw !== null) {
+      const af: GameObject = afRaw;
+      af.setAlpha(0.10 + 0.04 * Math.sin(tSec * 4.5));
+    }
+
+    // Update orbiting Holy Tomes + projectiles
+    const pObjRaw = this.projLayer;
+    const eObjRaw = this.enemyLayer;
+    if (pObjRaw !== null && eObjRaw !== null) {
+      const pGslRaw = pObjRaw.gpuSprites;
+      const eGslRaw = eObjRaw.gpuSprites;
+      if (pGslRaw !== null && eGslRaw !== null) {
+        const pl: GpuSpriteLayerData = pGslRaw;
+        const el: GpuSpriteLayerData = eGslRaw;
+
+        // 1. Projectiles & orbiting tomes
+        for (let i = 0; i < pl.members.length; i++) {
+          const pm: GpuSpriteMember = pl.members[i];
+          if (this.projKind[i] === 2) {
+            const ang = pm.phase + tSec * 2.6;
+            pm.x = this.heroX + Math.cos(ang) * 96.0;
+            pm.y = this.heroY + Math.sin(ang) * 96.0;
+            pm.rotation = ang + 1.57;
+          } else {
+            this.projLife[i] = this.projLife[i] - dt;
+            if (this.projLife[i] <= 0.0 || pm.x < -20.0 || pm.x > W + 20.0 || pm.y < -20.0 || pm.y > H + 20.0) {
+              const ang = this.rng.realInRange(0.0, TAU);
+              const isFire = this.projKind[i] === 0;
+              const spd = isFire ? 175.0 : 240.0;
+              pm.x = this.heroX + Math.cos(ang) * 18.0;
+              pm.y = this.heroY + Math.sin(ang) * 18.0;
+              pm.vx = Math.cos(ang) * spd;
+              pm.vy = Math.sin(ang) * spd;
+              pm.rotation = ang;
+              this.projLife[i] = this.rng.realInRange(0.75, 1.55);
+            }
+          }
+        }
+
+        // 2. All 1,000 enemies: homing AI, separation ring, projectile hit flash, kill & respawn
+        const hx = this.heroX;
+        const hy = this.heroY;
+        const spObjRaw = this.sparks;
+        for (let i = 0; i < el.members.length; i++) {
+          const em: GpuSpriteMember = el.members[i];
+          const dx = hx - em.x;
+          const dy = hy - em.y;
+          const distSq = dx * dx + dy * dy;
+          const dist = Math.sqrt(distSq > 1.0 ? distSq : 1.0);
+          const spd = this.enemySpeed[i];
+
+          // Swirl slightly so the horde feels alive and menacing
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const swirl = (i & 1) === 0 ? 0.18 : -0.18;
+          em.vx = (nx - ny * swirl) * spd;
+          em.vy = (ny + nx * swirl) * spd;
+
+          // Keep a clean combat ring around the hero (Garlic Aura pushes enemies back!)
+          if (dist < 104.0) {
+            em.x = hx - nx * 104.0;
+            em.y = hy - ny * 104.0;
+            this.enemyFlash[i] = 0.08;
+            this.enemyHp[i] = this.enemyHp[i] - 1;
+          }
+
+          // Sparse deterministic hit check against active projectiles for real combat churn
+          const pIdx = (i + this.frameIdx * 7) % pl.members.length;
+          const pm: GpuSpriteMember = pl.members[pIdx];
+          const pdx = em.x - pm.x;
+          const pdy = em.y - pm.y;
+          if (pdx * pdx + pdy * pdy < 324.0) {
+            this.enemyHp[i] = this.enemyHp[i] - 2;
+            this.enemyFlash[i] = 0.12;
+            em.x = em.x - nx * 8.0;
+            em.y = em.y - ny * 8.0;
+            if (spObjRaw !== null && (i % 19 === 0)) {
+              const spdRaw = spObjRaw.particles;
+              if (spdRaw !== null) {
+                spdRaw.emitAt(em.x, em.y, 1);
+              }
+            }
+          }
+
+          // Update hit flash tint
+          const ec = em.color;
+          if (this.enemyFlash[i] > 0.0) {
+            this.enemyFlash[i] = this.enemyFlash[i] - dt;
+            ec.r = 1.0; ec.g = 0.95; ec.b = 0.95;
+            em.scaleX = 1.25; em.scaleY = 1.25;
+          } else {
+            ec.r = 1.0; ec.g = 1.0; ec.b = 1.0;
+            const baseSc = this.enemyKind[i] === 4 ? 1.35 : 1.05;
+            em.scaleX = baseSc; em.scaleY = baseSc;
+          }
+
+          // Kill & respawn on arena perimeter to keep 1,000 live enemies
+          if (this.enemyHp[i] <= 0) {
+            this.kills += 1;
+            this.xpProgress = this.xpProgress + 0.002;
+            if (this.xpProgress > 0.96) { this.xpProgress = 0.25; }
+            const ang = this.rng.realInRange(0.0, TAU);
+            em.x = hx + Math.cos(ang) * 440.0;
+            em.y = hy + Math.sin(ang) * 285.0;
+            this.enemyHp[i] = this.enemyKind[i] === 4 ? 5 : 2;
+          }
+        }
+      }
+    }
+
+    // 3. Redraw crisp Lightning bolts & radiant arcane beams in Graphics
+    const fxObjRaw = this.fxGfx;
+    if (fxObjRaw !== null) {
+      const gRaw = fxObjRaw.graphics;
+      if (gRaw !== null) {
+        const g: GraphicsData = gRaw;
+        g.clear();
+        // 4 crackling cyan lightning strikes hitting the horde
+        const targetsX: float64[] = [210.0, 588.0, 265.0, 540.0];
+        const targetsY: float64[] = [152.0, 175.0, 392.0, 384.0];
+        for (let b = 0; b < 4; b++) {
+          const jitter = Math.sin(tSec * 18.0 + b * 2.1) * 14.0;
+          const tx = targetsX[b] + jitter;
+          const ty = targetsY[b];
+          g.setLineStyle(5.0, 0x38bdf8, 0.26);
+          g.lineBetween(tx - 16.0, 28.0, tx + 8.0, ty * 0.55);
+          g.lineBetween(tx + 8.0, ty * 0.55, tx, ty);
+          g.setLineStyle(2.0, 0xe0f2fe, 0.92);
+          g.lineBetween(tx - 16.0, 28.0, tx + 8.0, ty * 0.55);
+          g.lineBetween(tx + 8.0, ty * 0.55, tx, ty);
+          g.setFillStyle(0x7dd3fc, 0.65);
+          g.fillCircle(tx, ty, 11.0);
+        }
+        // Rotating sacred slash lines
+        const sAng = tSec * 3.0;
+        g.setLineStyle(3.0, 0xfda4af, 0.55);
+        g.lineBetween(
+          this.heroX + Math.cos(sAng) * 42.0,
+          this.heroY + Math.sin(sAng) * 42.0,
+          this.heroX + Math.cos(sAng) * 86.0,
+          this.heroY + Math.sin(sAng) * 86.0
+        );
+      }
+    }
+
+    // 4. Update HUD
+    const kt = this.killsText;
+    if (kt !== null) {
+      kt.setText(`KILLS ${this.kills}`);
+    }
+    const xfRaw = this.xpFill;
+    if (xfRaw !== null) {
+      const xf: GameObject = xfRaw;
+      xf.width = 716.0 * this.xpProgress;
+    }
+    const tt = this.timerText;
+    if (tt !== null) {
+      const totalS = floorInt(this.elapsedSec);
+      const mm = floorInt((totalS * 1.0) / 60.0);
+      const ss = totalS % 60;
+      const mStr = mm < 10 ? `0${mm}` : `${mm}`;
+      const sStr = ss < 10 ? `0${ss}` : `${ss}`;
+      tt.setText(`${mStr}:${sStr}`);
+    }
+  }
+}
+
+
+let gWebGames: Game[] = [];
+let gLastDraws: int = 0;
+
+export function web_init(): int {
+  if (gWebGames.length > 0) { return 0; }
+  const cfg = new GameConfig(W, H);
+  cfg.addScene(new SurvivorScene());
+  cfg.title = "ErisScript — Vampire Survivors-style Horde Demo (eris-phaser v0.3.0 Web)";
+  cfg.gravityY = 0.0;
+  cfg.backgroundColor = 0x090d16;
+  const g = new Game(cfg);
+  g.startWeb();
+  gWebGames.push(g);
+  return 0;
+}
+
+export function web_frame(dtMs: float64): int {
+  if (gWebGames.length === 0) { web_init(); }
+  if (gWebGames.length === 0) { return 0; }
+  gLastDraws = gWebGames[0].stepWebFrame(dtMs);
+  return gLastDraws;
+}
+
+export function web_entity_count(): int {
+  return TOTAL_ENTITIES;
+}
+
+export function web_draw_calls(): int {
+  return gLastDraws;
+}
+
+function main(): void {}

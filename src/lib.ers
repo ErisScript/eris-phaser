@@ -1,7 +1,7 @@
 // eris-phaser — Phaser 4-style 2D game engine for ErisScript powered by eris-wgpu (WebGPU).
 // Zero C code, zero unsafe blocks.
 
-export const ERIS_PHASER_VERSION: string = "0.2.0";
+export const ERIS_PHASER_VERSION: string = "0.3.0";
 export const PHASER_STYLE_VERSION: string = "4.3.0";
 
 export { writePngRgba, decodePngRgba } from "./png.ers";
