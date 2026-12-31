@@ -1,0 +1,258 @@
+// examples/phaser4_showcase.ers — Rich Phaser 4 Neon Night Platformer Showcase on eris-wgpu.
+// Usage:
+//   phaser4_showcase <out.png>   -> renders 60 frames headlessly on Vulkan & saves PNG
+//   phaser4_showcase             -> opens interactive OS window (falls back to headless)
+
+import { args } from "std:process";
+import {
+  ERIS_PHASER_VERSION,
+  GameConfig,
+  Game,
+  Scene,
+  GameObject,
+  NoiseData,
+  GpuSpriteLayerData,
+  ParticleData,
+  Tileset,
+  createTilemapFrom2D,
+  GRADIENT_LINEAR,
+  NOISE_SIMPLEX_2D,
+  TINT_FILL,
+  TINT_ADD,
+  BLEND_ADD,
+  BLEND_SCREEN,
+  colorFromHex,
+  colorFromHexA,
+  RandomDataGenerator,
+  addEffectBloom,
+} from "../src/lib.ers";
+
+const W: int = 800;
+const H: int = 512;
+
+function buildShowcase(game: Game): Scene {
+  const s = game.createScene("showcase");
+  const rng = new RandomDataGenerator(20260410);
+
+  // 1. Phaser 4 Procedural Textures (tileset, hero, drone, crystal, star)
+  game.textures.createTilesetTexture("neon_tiles", 32, 4, (tex, idx, ox, oy, sz): void => {
+    for (let y = 0; y < sz; y++) {
+      for (let x = 0; x < sz; x++) {
+        const edge = (x === 0 || y === 0 || x === sz - 1 || y === sz - 1);
+        if (idx === 0) {
+          // Dark slate brick with neon cyan top rim
+          if (y < 3) { tex.setPixel(ox + x, oy + y, 34, 211, 238, 255); }
+          else if (edge) { tex.setPixel(ox + x, oy + y, 45, 58, 92, 255); }
+          else if (((y % 16) === 0) || (((x + (y >= 16 ? 8 : 0)) % 16) === 0)) {
+            tex.setPixel(ox + x, oy + y, 16, 22, 40, 255);
+          } else {
+            tex.setPixel(ox + x, oy + y, 28, 38, 66, 255);
+          }
+        } else if (idx === 1) {
+          // Floating platform tile (rose accent top)
+          if (y < 4) { tex.setPixel(ox + x, oy + y, 244, 63, 94, 255); }
+          else if (y < 14) { tex.setPixel(ox + x, oy + y, 42, 34, 68, 255); }
+          else { tex.setPixel(ox + x, oy + y, 0, 0, 0, 0); }
+        } else if (idx === 2) {
+          // Deep stone pillar
+          if (edge) { tex.setPixel(ox + x, oy + y, 56, 70, 108, 255); }
+          else { tex.setPixel(ox + x, oy + y, 22, 30, 54, 255); }
+        } else {
+          // Glowing crystal block
+          const d = Math.abs(x - 16) + Math.abs(y - 16);
+          if (d < 10) { tex.setPixel(ox + x, oy + y, 165, 243, 252, 255); }
+          else if (d < 15) { tex.setPixel(ox + x, oy + y, 34, 211, 238, 255); }
+          else { tex.setPixel(ox + x, oy + y, 0, 0, 0, 0); }
+        }
+      }
+    }
+  });
+
+  game.textures.createRoundedRectTexture(
+    "hero", 28, 36, 7.0,
+    colorFromHex(0xf43f5e),
+    colorFromHex(0xffffff),
+    2.0
+  );
+  // Draw visor stripe on hero
+  const hTex = game.textures.get("hero");
+  for (let y = 9; y < 16; y++) {
+    for (let x = 13; x < 24; x++) {
+      hTex.setPixel(x, y, 224, 242, 254, 255);
+    }
+  }
+  hTex.upload();
+
+  game.textures.createCircleTexture("orb", 10, colorFromHex(0x22d3ee), colorFromHex(0xffffff), 2.0);
+  game.textures.createCircleTexture("star4", 4, colorFromHex(0xffffff), colorFromHex(0xffffff), 0.0);
+  game.textures.createStarTexture("gem", 24, 6, colorFromHex(0xfbbf24));
+  game.textures.createRoundedRectTexture("drone", 30, 18, 6.0, colorFromHex(0xa855f7), colorFromHex(0xf0abfc), 1.5);
+
+  // 2. Phaser 4 Gradient Sky (GRADIENT_LINEAR)
+  const sky = s.add.gradient(W * 0.5, H * 0.5, W * 1.0, H * 1.0, GRADIENT_LINEAR).setDepth(-100.0);
+  const skyG = sky.gradient;
+  if (skyG !== null) {
+    skyG.setStops4(0x060918, 0x111a3e, 0x261f52, 0x4c2052);
+  }
+
+  // 3. Phaser 4 Noise Aurora Bands (NOISE_SIMPLEX_2D)
+  const aurora = s.add.noise(W * 0.5, 190.0, W * 1.0, 380.0, NOISE_SIMPLEX_2D).setDepth(-90.0).setBlendMode(BLEND_SCREEN);
+  const auroraRaw = aurora.noise;
+  if (auroraRaw !== null) {
+    const auroraN: NoiseData = auroraRaw;
+    auroraN.scale = 3.8;
+    auroraN.octaves = 4;
+    auroraN.speed = 0.65;
+    auroraN.colorA = colorFromHexA(0x060918, 0.0);
+    auroraN.colorB = colorFromHexA(0x22d3ee, 0.28);
+  }
+
+  // 4. Crescent Moon (in front of starfield so no stars overlap the dark side)
+  s.add.circle(675.0, 108.0, 38.0, 0xfef3c7, 0.96).setDepth(-78.0);
+  s.add.circle(690.0, 100.0, 33.0, 0x0e1635, 1.0).setDepth(-77.0);
+
+  // 5. Phaser 4 SpriteGPULayer — 120 twinkling stars & fireflies in 1 SINGLE GPU draw call!
+  const starLayer = s.add.spriteGPULayer("star4").setDepth(-85.0);
+  const starRaw = starLayer.gpuSprites;
+  if (starRaw !== null) {
+    const starG: GpuSpriteLayerData = starRaw;
+    starG.wrapWidth = W * 1.0;
+    starG.wrapHeight = H * 1.0;
+    for (let i = 0; i < 120; i++) {
+      const sx = rng.realInRange(0.0, W * 1.0);
+      const sy = rng.realInRange(0.0, 360.0);
+      const sc = rng.realInRange(0.35, 1.15);
+      const tint = i % 3 === 0 ? 0x67e8f9 : (i % 3 === 1 ? 0xfda4af : 0xfef9c3);
+      const m = starG.addSimple(sx, sy, sc, tint, rng.realInRange(0.45, 1.0));
+      m.phase = rng.realInRange(0.0, 6.28);
+      m.pulseSpeed = rng.realInRange(1.5, 4.5);
+      if (i > 90) {
+        m.vx = rng.realInRange(-18.0, 18.0);
+        m.vy = rng.realInRange(-10.0, 10.0);
+      }
+    }
+  }
+
+  // 6. Phaser 4 TilemapGPULayer — 25x16 map in 1 SINGLE GPU draw call!
+  const mapRows: int[][] = [];
+  for (let r = 0; r < 16; r++) {
+    const row: int[] = [];
+    for (let c = 0; c < 25; c++) {
+      if (r >= 13) { row.push(r === 13 ? 1 : 3); }
+      else if (r === 10 && c >= 3 && c <= 7) { row.push(2); }
+      else if (r === 8 && c >= 10 && c <= 14) { row.push(2); }
+      else if (r === 10 && c >= 17 && c <= 21) { row.push(2); }
+      else if (r === 12 && (c === 12 || c === 19)) { row.push(4); }
+      else { row.push(0); }
+    }
+    mapRows.push(row);
+  }
+  const tilemap = createTilemapFrom2D(mapRows, 32, 32);
+  const tileset = new Tileset("neon", "neon_tiles", 32, 32, 4);
+  const mapLayer = tilemap.createGPULayer(s.add, tileset, 0.0, 0.0).setDepth(0.0);
+  mapLayer.setLighting(true);
+
+  // 7. Distant mountain silhouette (Graphics)
+  const mtns = s.add.graphics().setDepth(-70.0);
+  const mtnsG = mtns.graphics;
+  if (mtnsG !== null) {
+    mtnsG.setFillStyle(0x131b38, 0.92);
+    mtnsG.fillTriangle(-20.0, 420.0, 150.0, 220.0, 320.0, 420.0);
+    mtnsG.fillTriangle(200.0, 420.0, 410.0, 195.0, 620.0, 420.0);
+    mtnsG.fillTriangle(480.0, 420.0, 670.0, 245.0, 840.0, 420.0);
+  }
+
+  // 8. Hero Sprite + Arcade Physics + headlamp ConeLight
+  const hero = s.physics.add.sprite(192.0, 260.0, "hero", "__BASE").setDepth(12.0);
+  const heroB = hero.body;
+  if (heroB !== null) {
+    heroB.setCollideWorldBounds(true).setBounce(0.0, 0.25).setSize(28.0, 36.0);
+  }
+
+  // Glowing gems with Tween bobbing
+  const gemCoords: float64[][] = [
+    [160.0, 270.0], [384.0, 206.0], [430.0, 206.0], [608.0, 270.0], [652.0, 270.0],
+  ];
+  for (let i = 0; i < gemCoords.length; i++) {
+    const gx = gemCoords[i][0];
+    const gy = gemCoords[i][1];
+    const g = s.add.image(gx, gy, "gem", "__BASE").setDepth(8.0);
+    addEffectBloom(g, 0.85, 3.0);
+    s.tweens.add(g, "y", gy - 12.0, 900.0 + i * 110.0, "Sine.InOut", true, -1);
+    s.tweens.add(g, "angle", 25.0, 1200.0, "Sine.InOut", true, -1);
+  }
+
+  // Patrolling drone with Tween
+  const drone = s.add.image(330.0, 162.0, "drone", "__BASE").setDepth(9.0);
+  s.tweens.add(drone, "x", 510.0, 1800.0, "Sine.InOut", true, -1);
+
+  // Energy orb with Phaser 4 TINT_ADD
+  const orb = s.add.image(110.0, 386.0, "orb", "__BASE").setDepth(9.0);
+  orb.setTint(0x38bdf8).setTintMode(TINT_ADD);
+
+  // Particle burst behind hero
+  const sparks = s.add.particles(192.0, 290.0, 0xfda4af).setDepth(10.0);
+  const sparksRaw = sparks.particles;
+  if (sparksRaw !== null) {
+    const sparksP: ParticleData = sparksRaw;
+    sparksP.gravityY = 85.0;
+    sparksP.speedMin = 25.0;
+    sparksP.speedMax = 95.0;
+    sparksP.lifespanSec = 1.1;
+    sparksP.sizeStart = 6.0;
+    sparksP.sizeEnd = 1.5;
+    sparksP.emitting = true;
+    sparksP.rateMs = 95.0;
+    sparksP.emitAt(192.0, 300.0, 14);
+  }
+
+  // 9. Phaser 4 Lighting + Cone Light
+  s.lights.enable().setAmbientColor(0x64749a);
+  s.lights.addConeLight(210.0, 292.0, 360.0, 0xfff3c4, 1.9, 0.16, 0.25, 0.56);
+  s.lights.addLight(400.0, 384.0, 240.0, 0x22d3ee, 1.6);
+
+  // 10. Camera-level Unified Filter (Vignette)
+  s.cameras.main.filters.addVignette(0.58, 0.42);
+
+  // 11. Crisp HUD panel (RectangleShape.setRounded + Text)
+  const hud = s.add.rectangle(224.0, 44.0, 418.0, 62.0, 0x0b1120, 0.84).setRounded(10.0).setDepth(50.0);
+  hud.setStrokeStyle(1.5, 0x334155, 0.9);
+  s.add.text(28.0, 22.0, "ERIS-PHASER v0.1 // PHASER 4 ON WGPU", 11.0, 0xf8fafc).setDepth(51.0);
+  s.add.text(28.0, 42.0, "GRADIENT + NOISE + CONE LIGHT + FILTERS", 9.0, 0x38bdf8).setDepth(51.0);
+  s.add.text(28.0, 57.0, "SPRITE GPU LAYER: 120 (1 DRAW) | MAP: 1 DRAW", 8.5, 0xfda4af).setDepth(51.0);
+
+  const badge = s.add.rectangle(676.0, 34.0, 212.0, 32.0, 0xf43f5e, 0.92).setRounded(8.0).setDepth(50.0);
+  badge.setStrokeStyle(1.0, 0xfda4af, 0.8);
+  s.add.text(586.0, 29.0, `V${ERIS_PHASER_VERSION} - ZERO UNSAFE`, 10.0, 0xffffff).setDepth(51.0);
+
+  // Keep tilemap collision alive inside update
+  s.onUpdate = (sc: Scene, t: float64, dt: float64): void => {
+    sc.physics.world.collideWithTilemapLayer(hero, mapLayer, [1, 2, 3, 4]);
+    sparks.setPosition(hero.x, hero.y + 8.0);
+    if (sc.lights.lights.length > 0) {
+      sc.lights.lights[0].setPosition(hero.x + 12.0, hero.y - 4.0);
+    }
+  };
+
+  return s;
+}
+
+const cfg = new GameConfig(W, H);
+cfg.title = "ErisScript — Phaser 4 Showcase (eris-wgpu)";
+cfg.gravityY = 620.0;
+cfg.backgroundColor = 0x060918;
+
+const game = new Game(cfg);
+buildShowcase(game);
+game.scene.start("showcase");
+
+if (args.length > 0) {
+  const outPath = args[0];
+  game.runHeadless(60);
+  game.captureScreenshot(outPath);
+  console.log(`Saved Phaser 4 showcase screenshot: ${outPath} (${W}x${H}, drawCalls=${game.lastDrawCalls()})`);
+} else {
+  game.run();
+}
+
+game.destroy();

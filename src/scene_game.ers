@@ -1,0 +1,909 @@
+// eris-phaser/src/scene_game.ers — WgpuRenderer (RenderNode execution, Lighting+ConeLights,
+// Unified Filters, 1-draw-call SpriteGPULayer & TilemapGPULayer), Scene, SceneManager, and Game.
+
+import { sleep } from "std:time";
+import {
+  wgpuInit,
+  wgpuShutdown,
+  wgpuFlush,
+  wgpuTextureCreate,
+  wgpuTextureDestroy,
+  wgpuTextureClear,
+  wgpuTextureReadRgba,
+  wgpuDrawTexturedQuad,
+  wgpuDrawRectShader,
+  wgpuDrawRectShader4,
+  wgpuDrawRect,
+  wgpuDrawCircle,
+  wgpuDrawLine,
+  wgpuDrawText,
+  wgpuShaderSetVec4,
+  wgpuTriBegin,
+  wgpuTriVertex,
+  wgpuTriIndex,
+  wgpuTriDraw,
+  wgpuDrawCallCount,
+  wgpuResetDrawCallCount,
+  wgpuWindowOpen,
+  wgpuWindowClose,
+  wgpuWindowIsOpen,
+  wgpuWindowPoll,
+  wgpuWindowEventCount,
+  wgpuWindowEventType,
+  wgpuWindowEventA,
+  wgpuWindowEventB,
+  wgpuWindowPresent,
+  WGPU_BLEND_SOURCE_OVER,
+  WGPU_BLEND_COPY,
+  WGPU_FILTER_LINEAR,
+  WGPU_FILTER_NEAREST,
+  WGPU_ADDRESS_CLAMP_TO_EDGE,
+} from "eris-wgpu";
+import { Color, colorFromHex, floorInt } from "./math.ers";
+import { EventEmitter, DataManager } from "./events.ers";
+import { Texture, TextureManager } from "./textures.ers";
+import { AnimationManager } from "./animations.ers";
+import {
+  TINT_MULTIPLY,
+  toWgpuBlend,
+  Filter,
+  FilterList,
+  LightsManager,
+  ShaderLibrary,
+  RenderNodeManager,
+  applySingleFilter,
+  applyLightingToTexture,
+} from "./render_nodes.ers";
+import { GameObject, GameObjectFactory, NoiseData } from "./gameobjects.ers";
+import { Camera, CameraManager } from "./cameras.ers";
+import { ArcadePhysicsPlugin } from "./physics.ers";
+import { TweenManager } from "./tweens.ers";
+import { InputPlugin, Clock, SoundManager } from "./input_time_audio.ers";
+import { writePngRgba } from "./png.ers";
+
+// =========================================================================
+// Scene & SceneManager
+// =========================================================================
+export class Scene {
+  key: string = "default";
+  active: bool = false;
+  visible: bool = true;
+  paused: bool = false;
+  initialized: bool = false;
+
+  add: GameObjectFactory;
+  cameras: CameraManager;
+  physics: ArcadePhysicsPlugin;
+  tweens: TweenManager = new TweenManager();
+  time: Clock = new Clock();
+  input: InputPlugin = new InputPlugin();
+  anims: AnimationManager = new AnimationManager();
+  textures: TextureManager;
+  lights: LightsManager = new LightsManager();
+  sound: SoundManager = new SoundManager();
+  events: EventEmitter = new EventEmitter();
+  registry: DataManager;
+
+  onInit: ((scene: Scene) => void)? = null;
+  onPreload: ((scene: Scene) => void)? = null;
+  onCreate: ((scene: Scene) => void)? = null;
+  onUpdate: ((scene: Scene, timeMs: float64, deltaMs: float64) => void)? = null;
+  onShutdown: ((scene: Scene) => void)? = null;
+
+  constructor(key: string, width: float64, height: float64, gravityY: float64, textures: TextureManager, registry: DataManager) {
+    this.key = key;
+    this.textures = textures;
+    this.registry = registry;
+    this.add = new GameObjectFactory(textures);
+    this.cameras = new CameraManager(width, height);
+    this.physics = new ArcadePhysicsPlugin(width, height, gravityY, this.add);
+  }
+
+  setLifecycle(
+    onInit: ((s: Scene) => void)?,
+    onPreload: ((s: Scene) => void)?,
+    onCreate: ((s: Scene) => void)?,
+    onUpdate: ((s: Scene, t: float64, dt: float64) => void)?
+  ): Scene {
+    this.onInit = onInit;
+    this.onPreload = onPreload;
+    this.onCreate = onCreate;
+    this.onUpdate = onUpdate;
+    return this;
+  }
+
+  boot(): void {
+    if (this.initialized) { return; }
+    this.initialized = true;
+    this.active = true;
+    this.visible = true;
+    this.paused = false;
+    const initFn = this.onInit;
+    if (initFn !== null) { initFn(this); }
+    const preFn = this.onPreload;
+    if (preFn !== null) { preFn(this); }
+    const crFn = this.onCreate;
+    if (crFn !== null) { crFn(this); }
+    this.events.emit("create", this.key);
+  }
+
+  step(timeMs: float64, deltaMs: float64): void {
+    if (!this.active || this.paused) { return; }
+    const deltaSec = deltaMs * 0.001;
+    this.time.update(deltaMs);
+    this.tweens.update(deltaMs);
+    this.physics.world.step(deltaSec);
+
+    // Step sprite animations, particle emitters, GPU sprite layers, and noise timers
+    const list = this.add.displayList;
+    for (let i = 0; i < list.length; i++) {
+      const obj = list[i];
+      if (!obj.active) { continue; }
+      const animSt = obj.anims;
+      if (animSt !== null && animSt.isPlaying) {
+        const fr = animSt.step(deltaMs, this.anims, obj.events);
+        if (fr !== null) {
+          if (fr.textureKey.length > 0) { obj.textureKey = fr.textureKey; }
+          if (fr.frameName.length > 0) { obj.frameName = fr.frameName; }
+        }
+      }
+      const pd = obj.particles;
+      if (pd !== null) {
+        pd.update(deltaSec, obj.x, obj.y);
+      }
+      const gsl = obj.gpuSprites;
+      if (gsl !== null) {
+        gsl.update(deltaSec);
+      }
+      const ndRaw = obj.noise;
+      if (ndRaw !== null) {
+        const nd: NoiseData = ndRaw;
+        nd.time = nd.time + deltaSec * nd.speed;
+      }
+    }
+
+    const updFn = this.onUpdate;
+    if (updFn !== null) { updFn(this, timeMs, deltaMs); }
+    this.cameras.update(deltaMs);
+    this.events.emit("update", this.key);
+  }
+
+  shutdown(): void {
+    this.active = false;
+    const sdFn = this.onShutdown;
+    if (sdFn !== null) { sdFn(this); }
+    this.add.clear();
+    this.events.emit("shutdown", this.key);
+  }
+}
+
+export class SceneManager {
+  scenes: Map<string, Scene> = new Map<string, Scene>();
+  order: string[] = [];
+
+  add(scene: Scene): Scene {
+    if (!this.scenes.has(scene.key)) {
+      this.order.push(scene.key);
+    }
+    this.scenes.set(scene.key, scene);
+    return scene;
+  }
+
+  getScene(key: string): Scene? {
+    return this.scenes.get(key);
+  }
+
+  start(key: string): void {
+    for (let i = 0; i < this.order.length; i++) {
+      const sRaw = this.scenes.get(this.order[i]);
+      if (sRaw !== null) {
+        const s: Scene = sRaw;
+        if (s.key !== key && s.active) {
+          s.active = false;
+          s.visible = false;
+        }
+      }
+    }
+    const targetRaw = this.scenes.get(key);
+    if (targetRaw !== null) {
+      const target: Scene = targetRaw;
+      target.boot();
+      target.active = true;
+      target.visible = true;
+      target.paused = false;
+    }
+  }
+
+  launch(key: string): void {
+    const targetRaw = this.scenes.get(key);
+    if (targetRaw !== null) {
+      const target: Scene = targetRaw;
+      target.boot();
+      target.active = true;
+      target.visible = true;
+      target.paused = false;
+    }
+  }
+
+  stop(key: string): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.shutdown();
+      s.visible = false;
+    }
+  }
+
+  pause(key: string): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.paused = true;
+    }
+  }
+
+  resume(key: string): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.paused = false;
+    }
+  }
+
+  restart(key: string): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.shutdown();
+      s.initialized = false;
+      s.boot();
+    }
+  }
+
+  isActive(key: string): bool {
+    const s = this.scenes.get(key);
+    return s !== null && s.active && !s.paused;
+  }
+}
+
+// =========================================================================
+// GameConfig & WgpuRenderer
+// =========================================================================
+export class GameConfig {
+  title: string = "ErisScript Phaser 4";
+  width: int = 800;
+  height: int = 600;
+  backgroundColor: int = 0x0b0f19;
+  gravityY: float64 = 0.0;
+  pixelArt: bool = false;
+  targetFps: int = 60;
+  scenes: Scene[] = [];
+
+  constructor(width: int, height: int) {
+    this.width = width > 0 ? width : 800;
+    this.height = height > 0 ? height : 600;
+  }
+}
+
+function sortByDepth(list: GameObject[]): GameObject[] {
+  const out: GameObject[] = [];
+  for (let i = 0; i < list.length; i++) {
+    out.push(list[i]);
+  }
+  // Insertion sort (stable, preserves creation order for equal depth)
+  for (let i = 1; i < out.length; i++) {
+    const key = out[i];
+    let j = i - 1;
+    while (j >= 0 && out[j].depth > key.depth) {
+      out[j + 1] = out[j];
+      j -= 1;
+    }
+    out[j + 1] = key;
+  }
+  return out;
+}
+
+export class WgpuRenderer {
+  width: int = 800;
+  height: int = 600;
+  pixelArt: bool = false;
+  mainTexId: int = -1;
+  litTexId: int = -1;
+  litOutTexId: int = -1;
+  scratchA: int = -1;
+  scratchB: int = -1;
+  shaders: ShaderLibrary = new ShaderLibrary();
+  renderNodes: RenderNodeManager = new RenderNodeManager();
+  lastDrawCalls: int = 0;
+
+  constructor(width: int, height: int, pixelArt: bool) {
+    wgpuInit();
+    this.width = width > 0 ? width : 800;
+    this.height = height > 0 ? height : 600;
+    this.pixelArt = pixelArt;
+    this.mainTexId = wgpuTextureCreate(this.width, this.height);
+    this.litTexId = wgpuTextureCreate(this.width, this.height);
+    this.litOutTexId = wgpuTextureCreate(this.width, this.height);
+    this.scratchA = wgpuTextureCreate(this.width, this.height);
+    this.scratchB = wgpuTextureCreate(this.width, this.height);
+  }
+
+  filterMode(): int {
+    return this.pixelArt ? WGPU_FILTER_NEAREST : WGPU_FILTER_LINEAR;
+  }
+
+  drawObjectRaw(
+    dstId: int,
+    obj: GameObject,
+    cam: Camera,
+    textures: TextureManager,
+    parentX: float64,
+    parentY: float64
+  ): void {
+    if (!obj.visible || obj.alpha <= 0.001) { return; }
+
+    const sx = (cam.scrollX + cam.shakeOffsetX) * obj.scrollFactorX;
+    const sy = (cam.scrollY + cam.shakeOffsetY) * obj.scrollFactorY;
+    const worldX = parentX + obj.x;
+    const worldY = parentY + obj.y;
+    let drawX = worldX - sx;
+    let drawY = worldY - sy;
+    if (cam.roundPixels) {
+      drawX = floorInt(drawX + 0.5) * 1.0;
+      drawY = floorInt(drawY + 0.5) * 1.0;
+    }
+
+    const dw = obj.displayWidth();
+    const dh = obj.displayHeight();
+    const tlx = drawX - dw * obj.originX;
+    const tly = drawY - dh * obj.originY;
+    const bMode = toWgpuBlend(obj.blendMode);
+    const fMode = this.filterMode();
+    const t = obj.type;
+
+    if (t === "Container" || t === "Layer") {
+      const sorted = sortByDepth(obj.children);
+      for (let i = 0; i < sorted.length; i++) {
+        this.drawObjectRaw(dstId, sorted[i], cam, textures, worldX, worldY);
+      }
+      return;
+    }
+
+    if (t === "Gradient") {
+      const gd = obj.gradient;
+      if (gd === null) { return; }
+      const sh = this.shaders.ensureGradient();
+      wgpuShaderSetVec4(sh, 0, gd.shape * 1.0, gd.repeatMode * 1.0, obj.alpha, 0.0);
+      wgpuShaderSetVec4(sh, 1, gd.fromX, gd.fromY, gd.toX, gd.toY);
+      wgpuShaderSetVec4(sh, 2, gd.stop0.r, gd.stop0.g, gd.stop0.b, gd.stop0.a);
+      wgpuShaderSetVec4(sh, 3, gd.stop1.r, gd.stop1.g, gd.stop1.b, gd.stop1.a);
+      wgpuShaderSetVec4(sh, 4, gd.stop2.r, gd.stop2.g, gd.stop2.b, gd.stop2.a);
+      wgpuShaderSetVec4(sh, 5, gd.stop3.r, gd.stop3.g, gd.stop3.b, gd.stop3.a);
+      wgpuDrawRectShader(dstId, sh, dw, dh, 0, 0, 1.0, 0.0, tlx, 0.0, 1.0, tly, bMode, WGPU_FILTER_LINEAR);
+      return;
+    }
+
+    if (t === "Noise") {
+      const nd = obj.noise;
+      if (nd === null) { return; }
+      const sh = this.shaders.ensureNoise();
+      wgpuShaderSetVec4(sh, 0, nd.mode * 1.0, nd.scale, nd.octaves * 1.0, nd.seed);
+      wgpuShaderSetVec4(sh, 1, nd.scrollX, nd.scrollY, nd.time, obj.alpha);
+      wgpuShaderSetVec4(sh, 2, nd.colorA.r, nd.colorA.g, nd.colorA.b, nd.colorA.a);
+      wgpuShaderSetVec4(sh, 3, nd.colorB.r, nd.colorB.g, nd.colorB.b, nd.colorB.a);
+      wgpuDrawRectShader(dstId, sh, dw, dh, 0, 0, 1.0, 0.0, tlx, 0.0, 1.0, tly, bMode, WGPU_FILTER_LINEAR);
+      return;
+    }
+
+    if (t === "TilemapGPULayer") {
+      const tg = obj.tilemapGpu;
+      if (tg === null || tg.dataTexId <= 0) { return; }
+      const tileset = textures.get(tg.tilesetKey);
+      const sh = this.shaders.ensureTilemapGpu();
+      wgpuShaderSetVec4(sh, 0, tg.mapWidth * 1.0, tg.mapHeight * 1.0, tg.tileWidth * 1.0, tg.tileHeight * 1.0);
+      wgpuShaderSetVec4(sh, 1, tg.tilesetCount * 1.0, obj.alpha, 0.0, 0.0);
+      wgpuDrawRectShader(dstId, sh, dw, dh, tileset.gpuId, tg.dataTexId, 1.0, 0.0, tlx, 0.0, 1.0, tly, bMode, WGPU_FILTER_NEAREST);
+      return;
+    }
+
+    if (t === "SpriteGPULayer") {
+      const gsl = obj.gpuSprites;
+      if (gsl === null || gsl.members.length === 0) { return; }
+      const tex = textures.get(obj.textureKey);
+      const tw = tex.width * 1.0;
+      const th = tex.height * 1.0;
+      // Single GPU draw call for ALL members in this layer!
+      wgpuTriBegin();
+      let vIdx = 0;
+      for (let i = 0; i < gsl.members.length; i++) {
+        const m = gsl.members[i];
+        const fr = tex.get(m.frameName);
+        const mx = (m.x - (cam.scrollX + cam.shakeOffsetX) * m.scrollFactorX);
+        const my = (m.y - (cam.scrollY + cam.shakeOffsetY) * m.scrollFactorY);
+        const hw = (fr.width * 1.0) * m.scaleX * 0.5;
+        const hh = (fr.height * 1.0) * m.scaleY * 0.5;
+        const pulse = m.pulseSpeed > 0.0 ? (0.65 + 0.35 * Math.sin(m.phase)) : 1.0;
+        const ma = m.alpha * obj.alpha * pulse;
+        const cs = Math.cos(m.rotation);
+        const sn = Math.sin(m.rotation);
+        const sx0 = fr.cutX * 1.0;
+        const sy0 = fr.cutY * 1.0;
+        const sx1 = (fr.cutX + fr.cutWidth) * 1.0;
+        const sy1 = (fr.cutY + fr.cutHeight) * 1.0;
+        // 4 rotated corners
+        const x0 = mx + (-hw * cs - -hh * sn);
+        const y0 = my + (-hw * sn + -hh * cs);
+        const x1 = mx + (hw * cs - -hh * sn);
+        const y1 = my + (hw * sn + -hh * cs);
+        const x2 = mx + (hw * cs - hh * sn);
+        const y2 = my + (hw * sn + hh * cs);
+        const x3 = mx + (-hw * cs - hh * sn);
+        const y3 = my + (-hw * sn + hh * cs);
+        wgpuTriVertex(x0, y0, sx0, sy0, m.color.r, m.color.g, m.color.b, ma);
+        wgpuTriVertex(x1, y1, sx1, sy0, m.color.r, m.color.g, m.color.b, ma);
+        wgpuTriVertex(x2, y2, sx1, sy1, m.color.r, m.color.g, m.color.b, ma);
+        wgpuTriVertex(x3, y3, sx0, sy1, m.color.r, m.color.g, m.color.b, ma);
+        wgpuTriIndex(vIdx);
+        wgpuTriIndex(vIdx + 1);
+        wgpuTriIndex(vIdx + 2);
+        wgpuTriIndex(vIdx);
+        wgpuTriIndex(vIdx + 2);
+        wgpuTriIndex(vIdx + 3);
+        vIdx += 4;
+      }
+      if (vIdx > 0 && tw > 0.0 && th > 0.0) {
+        wgpuTriDraw(dstId, tex.gpuId, bMode, fMode, WGPU_ADDRESS_CLAMP_TO_EDGE, false);
+      }
+      return;
+    }
+
+    if (t === "TileSprite") {
+      const ts = obj.tileSprite;
+      if (ts === null) { return; }
+      const tex = textures.get(obj.textureKey);
+      const fr = tex.get(obj.frameName);
+      const sh = this.shaders.ensureTileSprite();
+      wgpuShaderSetVec4(sh, 0, fr.u0, fr.v0, fr.u1, fr.v1);
+      wgpuShaderSetVec4(sh, 1, ts.tilePositionX, ts.tilePositionY, ts.tileScaleX, ts.tileScaleY);
+      wgpuShaderSetVec4(sh, 2, ts.tileRotation, obj.alpha, 0.0, 0.0);
+      wgpuDrawRectShader(dstId, sh, dw, dh, tex.gpuId, 0, 1.0, 0.0, tlx, 0.0, 1.0, tly, bMode, fMode);
+      return;
+    }
+
+    if (t === "Shader") {
+      const sd = obj.shaderData;
+      if (sd === null || sd.shaderId <= 0) { return; }
+      for (let i = 0; i < 8; i++) {
+        const u = sd.uniforms[i];
+        wgpuShaderSetVec4(sd.shaderId, i, u.x, u.y, u.z, u.w);
+      }
+      const t0 = sd.texKeys.length > 0 ? textures.get(sd.texKeys[0]).gpuId : 0;
+      const t1 = sd.texKeys.length > 1 ? textures.get(sd.texKeys[1]).gpuId : 0;
+      const t2 = sd.texKeys.length > 2 ? textures.get(sd.texKeys[2]).gpuId : 0;
+      const t3 = sd.texKeys.length > 3 ? textures.get(sd.texKeys[3]).gpuId : 0;
+      if (t2 > 0 || t3 > 0) {
+        wgpuDrawRectShader4(dstId, sd.shaderId, dw, dh, t0, t1, t2, t3, 1.0, 0.0, tlx, 0.0, 1.0, tly, bMode, WGPU_FILTER_LINEAR);
+      } else {
+        wgpuDrawRectShader(dstId, sd.shaderId, dw, dh, t0, t1, 1.0, 0.0, tlx, 0.0, 1.0, tly, bMode, WGPU_FILTER_LINEAR);
+      }
+      return;
+    }
+
+    if (t === "Rectangle") {
+      const fr = obj.hasFill ? obj.fillColor.r : 0.0;
+      const fg = obj.hasFill ? obj.fillColor.g : 0.0;
+      const fb = obj.hasFill ? obj.fillColor.b : 0.0;
+      const fa = obj.hasFill ? obj.fillColor.a * obj.alpha : 0.0;
+      wgpuDrawRect(
+        dstId, tlx, tly, dw, dh,
+        fr, fg, fb, fa,
+        obj.cornerRadius, obj.strokeWidth,
+        obj.strokeColor.r, obj.strokeColor.g, obj.strokeColor.b, obj.strokeColor.a * obj.alpha
+      );
+      return;
+    }
+
+    if (t === "Circle") {
+      const r = (dw < dh ? dw : dh) * 0.5;
+      if (obj.hasFill) {
+        wgpuDrawCircle(dstId, drawX, drawY, r, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha, 0.0);
+      }
+      if (obj.strokeWidth > 0.0) {
+        wgpuDrawCircle(dstId, drawX, drawY, r, obj.strokeColor.r, obj.strokeColor.g, obj.strokeColor.b, obj.strokeColor.a * obj.alpha, obj.strokeWidth);
+      }
+      return;
+    }
+
+    if (t === "Line") {
+      wgpuDrawLine(
+        dstId, drawX, drawY, (parentX + obj.lineEndX) - sx, (parentY + obj.lineEndY) - sy,
+        obj.strokeWidth, obj.strokeColor.r, obj.strokeColor.g, obj.strokeColor.b, obj.strokeColor.a * obj.alpha
+      );
+      return;
+    }
+
+    if (t === "Polygon") {
+      const pts = obj.polygonPoints;
+      if (pts.length >= 3) {
+        wgpuTriBegin();
+        for (let i = 0; i < pts.length; i++) {
+          wgpuTriVertex(drawX + pts[i].x, drawY + pts[i].y, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+        }
+        for (let i = 1; i + 1 < pts.length; i++) {
+          wgpuTriIndex(0);
+          wgpuTriIndex(i);
+          wgpuTriIndex(i + 1);
+        }
+        wgpuTriDraw(dstId, 0, bMode, WGPU_FILTER_LINEAR, WGPU_ADDRESS_CLAMP_TO_EDGE, false);
+      }
+      return;
+    }
+
+    if (t === "Graphics") {
+      const gd = obj.graphics;
+      if (gd === null) { return; }
+      for (let i = 0; i < gd.commands.length; i++) {
+        const c = gd.commands[i];
+        const ox = c.x0 + drawX;
+        const oy = c.y0 + drawY;
+        if (c.kind === "rect") {
+          if (c.stroke) {
+            wgpuDrawRect(dstId, ox, oy, c.x1, c.y1, 0.0, 0.0, 0.0, 0.0, 0.0, c.lineWidth, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha);
+          } else {
+            wgpuDrawRect(dstId, ox, oy, c.x1, c.y1, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+          }
+        } else if (c.kind === "rrect") {
+          wgpuDrawRect(dstId, ox, oy, c.x1, c.y1, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha, c.radius, 0.0, 0.0, 0.0, 0.0, 0.0);
+        } else if (c.kind === "circle") {
+          wgpuDrawCircle(dstId, ox, oy, c.radius, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha, c.stroke ? c.lineWidth : 0.0);
+        } else if (c.kind === "line") {
+          wgpuDrawLine(dstId, ox, oy, c.x1 + drawX, c.y1 + drawY, c.lineWidth, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha);
+        } else if (c.kind === "tri") {
+          wgpuTriBegin();
+          wgpuTriVertex(c.x0 + drawX, c.y0 + drawY, 0.0, 0.0, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha);
+          wgpuTriVertex(c.x1 + drawX, c.y1 + drawY, 0.0, 0.0, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha);
+          wgpuTriVertex(c.x2 + drawX, c.y2 + drawY, 0.0, 0.0, c.color.r, c.color.g, c.color.b, c.color.a * obj.alpha);
+          wgpuTriIndex(0); wgpuTriIndex(1); wgpuTriIndex(2);
+          wgpuTriDraw(dstId, 0, bMode, WGPU_FILTER_LINEAR, WGPU_ADDRESS_CLAMP_TO_EDGE, false);
+        }
+      }
+      return;
+    }
+
+    if (t === "Particles") {
+      const pd = obj.particles;
+      if (pd === null || pd.particles.length === 0) { return; }
+      for (let i = 0; i < pd.particles.length; i++) {
+        const p = pd.particles[i];
+        wgpuDrawCircle(dstId, p.x - sx, p.y - sy, p.size * 0.5, p.color.r, p.color.g, p.color.b, p.alpha * obj.alpha, 0.0);
+      }
+      return;
+    }
+
+    if (t === "Text") {
+      const bg = obj.textBgColor;
+      if (bg !== null) {
+        wgpuDrawRect(dstId, tlx, tly, dw, dh, bg.r, bg.g, bg.b, bg.a * obj.alpha, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+      }
+      wgpuDrawText(
+        dstId,
+        tlx + obj.textPadding,
+        tly + obj.textPadding,
+        obj.textContent,
+        obj.fontScale,
+        obj.textColor.r, obj.textColor.g, obj.textColor.b, obj.textColor.a * obj.alpha
+      );
+      return;
+    }
+
+    if (t === "NineSlice") {
+      const ns = obj.nineSlice;
+      const tex = textures.get(obj.textureKey);
+      if (ns === null) { return; }
+      const tw = tex.width * 1.0;
+      const th = tex.height * 1.0;
+      const lw = ns.leftWidth;
+      const rw = ns.rightWidth;
+      const topH = ns.topHeight;
+      const bh = ns.bottomHeight;
+      const midSrcW = tw - lw - rw > 1.0 ? tw - lw - rw : 1.0;
+      const midSrcH = th - topH - bh > 1.0 ? th - topH - bh : 1.0;
+      const midDstW = dw - lw - rw > 1.0 ? dw - lw - rw : 1.0;
+      const midDstH = dh - topH - bh > 1.0 ? dh - topH - bh : 1.0;
+      // 9-patch regions
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, 0.0, 0.0, lw, topH, 1.0, 0.0, tlx, 0.0, 1.0, tly, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, lw, 0.0, midSrcW, topH, midDstW / midSrcW, 0.0, tlx + lw, 0.0, 1.0, tly, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, tw - rw, 0.0, rw, topH, 1.0, 0.0, tlx + lw + midDstW, 0.0, 1.0, tly, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, 0.0, topH, lw, midSrcH, 1.0, 0.0, tlx, 0.0, midDstH / midSrcH, tly + topH, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, lw, topH, midSrcW, midSrcH, midDstW / midSrcW, 0.0, tlx + lw, 0.0, midDstH / midSrcH, tly + topH, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, tw - rw, topH, rw, midSrcH, 1.0, 0.0, tlx + lw + midDstW, 0.0, midDstH / midSrcH, tly + topH, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, 0.0, th - bh, lw, bh, 1.0, 0.0, tlx, 0.0, 1.0, tly + topH + midDstH, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, lw, th - bh, midSrcW, bh, midDstW / midSrcW, 0.0, tlx + lw, 0.0, 1.0, tly + topH + midDstH, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      wgpuDrawTexturedQuad(dstId, tex.gpuId, tw - rw, th - bh, rw, bh, 1.0, 0.0, tlx + lw + midDstW, 0.0, 1.0, tly + topH + midDstH, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
+      return;
+    }
+
+    // Default textured quad: Image, Sprite, Star, RenderTexture, CaptureFrame, Stamp
+    const tex = textures.get(obj.textureKey);
+    const fr = tex.get(obj.frameName);
+    const fw = fr.cutWidth * 1.0;
+    const fh = fr.cutHeight * 1.0;
+    const cs = Math.cos(obj.rotation);
+    const sn = Math.sin(obj.rotation);
+    const m00 = cs * obj.scaleX;
+    const m10 = sn * obj.scaleX;
+    const m01 = -sn * obj.scaleY;
+    const m11 = cs * obj.scaleY;
+    const pivX = fw * obj.originX;
+    const pivY = fh * obj.originY;
+    const m02 = drawX - (m00 * pivX + m01 * pivY);
+    const m12 = drawY - (m10 * pivX + m11 * pivY);
+
+    if (obj.hasTint || obj.flipX || obj.flipY) {
+      const sh = this.shaders.ensureTint();
+      wgpuShaderSetVec4(sh, 0, fr.u0, fr.v0, fr.u1, fr.v1);
+      wgpuShaderSetVec4(sh, 1, obj.tintColor.r, obj.tintColor.g, obj.tintColor.b, obj.alpha);
+      wgpuShaderSetVec4(sh, 2, obj.tintMode * 1.0, obj.flipX ? 1.0 : 0.0, obj.flipY ? 1.0 : 0.0, 0.0);
+      wgpuDrawRectShader(dstId, sh, fw, fh, tex.gpuId, 0, m00, m01, m02, m10, m11, m12, bMode, fMode);
+    } else {
+      wgpuDrawTexturedQuad(
+        dstId, tex.gpuId,
+        fr.cutX * 1.0, fr.cutY * 1.0, fw, fh,
+        m00, m01, m02, m10, m11, m12,
+        1.0, 1.0, 1.0, obj.alpha,
+        bMode, fMode
+      );
+    }
+  }
+
+  runFilterChain(srcId: int, filters: FilterList): int {
+    const all: Filter[] = [];
+    for (let i = 0; i < filters.internal.length; i++) {
+      if (filters.internal[i].active) { all.push(filters.internal[i]); }
+    }
+    for (let i = 0; i < filters.external.length; i++) {
+      if (filters.external[i].active) { all.push(filters.external[i]); }
+    }
+    if (all.length === 0) { return srcId; }
+    let cur = srcId;
+    let next = this.scratchB;
+    for (let i = 0; i < all.length; i++) {
+      applySingleFilter(this.shaders, cur, next, this.width, this.height, all[i]);
+      const prev = cur;
+      cur = next;
+      next = (prev === this.scratchA) ? this.scratchB : this.scratchA;
+    }
+    return cur;
+  }
+
+  drawObjectWithFilters(dstId: int, obj: GameObject, cam: Camera, textures: TextureManager): void {
+    if (obj.filtersEnabled && obj.filters.hasActive()) {
+      wgpuTextureClear(this.scratchA, 0.0, 0.0, 0.0, 0.0);
+      this.drawObjectRaw(this.scratchA, obj, cam, textures, 0.0, 0.0);
+      const outId = this.runFilterChain(this.scratchA, obj.filters);
+      wgpuDrawTexturedQuad(
+        dstId, outId, 0.0, 0.0, this.width * 1.0, this.height * 1.0,
+        1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+        WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR
+      );
+    } else {
+      this.drawObjectRaw(dstId, obj, cam, textures, 0.0, 0.0);
+    }
+  }
+
+  renderScene(scene: Scene): int {
+    wgpuResetDrawCallCount();
+    const cam = scene.cameras.main;
+    const bg = cam.backgroundColor;
+    wgpuTextureClear(this.mainTexId, bg.r, bg.g, bg.b, bg.a);
+
+    const sorted = sortByDepth(scene.add.displayList);
+    let anyLit = false;
+    if (scene.lights.active) {
+      for (let i = 0; i < sorted.length; i++) {
+        if (sorted[i].visible && sorted[i].lightingEnabled) {
+          anyLit = true;
+          break;
+        }
+      }
+    }
+
+    if (anyLit) {
+      wgpuTextureClear(this.litTexId, 0.0, 0.0, 0.0, 0.0);
+      for (let i = 0; i < sorted.length; i++) {
+        const obj = sorted[i];
+        if (!obj.visible) { continue; }
+        if (obj.lightingEnabled) {
+          this.drawObjectWithFilters(this.litTexId, obj, cam, scene.textures);
+        }
+      }
+      applyLightingToTexture(
+        this.shaders, this.litTexId, this.litOutTexId,
+        this.width, this.height, scene.lights,
+        cam.scrollX + cam.shakeOffsetX, cam.scrollY + cam.shakeOffsetY
+      );
+      let litComposited = false;
+      for (let i = 0; i < sorted.length; i++) {
+        const obj = sorted[i];
+        if (!obj.visible) { continue; }
+        if (obj.lightingEnabled) {
+          if (!litComposited) {
+            litComposited = true;
+            wgpuDrawTexturedQuad(
+              this.mainTexId, this.litOutTexId, 0.0, 0.0, this.width * 1.0, this.height * 1.0,
+              1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+              1.0, 1.0, 1.0, 1.0,
+              WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR
+            );
+          }
+        } else {
+          this.drawObjectWithFilters(this.mainTexId, obj, cam, scene.textures);
+        }
+      }
+    } else {
+      for (let i = 0; i < sorted.length; i++) {
+        this.drawObjectWithFilters(this.mainTexId, sorted[i], cam, scene.textures);
+      }
+    }
+
+    // Camera-level fade & flash overlays
+    if (cam.fadeAlpha > 0.001) {
+      wgpuDrawRect(this.mainTexId, 0.0, 0.0, this.width * 1.0, this.height * 1.0, cam.fadeColor.r, cam.fadeColor.g, cam.fadeColor.b, cam.fadeAlpha, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    if (cam.flashAlpha > 0.001) {
+      wgpuDrawRect(this.mainTexId, 0.0, 0.0, this.width * 1.0, this.height * 1.0, cam.flashColor.r, cam.flashColor.g, cam.flashColor.b, cam.flashAlpha, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+
+    // Camera-level unified filters
+    if (cam.filters.hasActive()) {
+      wgpuDrawTexturedQuad(
+        this.scratchA, this.mainTexId, 0.0, 0.0, this.width * 1.0, this.height * 1.0,
+        1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+        WGPU_BLEND_COPY, WGPU_FILTER_LINEAR
+      );
+      const outId = this.runFilterChain(this.scratchA, cam.filters);
+      wgpuDrawTexturedQuad(
+        this.mainTexId, outId, 0.0, 0.0, this.width * 1.0, this.height * 1.0,
+        1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+        WGPU_BLEND_COPY, WGPU_FILTER_LINEAR
+      );
+    }
+
+    wgpuFlush();
+    this.lastDrawCalls = wgpuDrawCallCount();
+    return this.lastDrawCalls;
+  }
+
+  captureScreenshot(path: string): void {
+    const rgba = wgpuTextureReadRgba(this.mainTexId);
+    writePngRgba(path, this.width, this.height, rgba);
+  }
+
+  readRgba(): uint8[] {
+    return wgpuTextureReadRgba(this.mainTexId);
+  }
+
+  destroy(): void {
+    this.shaders.destroyAll();
+    if (this.mainTexId > 0) { wgpuTextureDestroy(this.mainTexId); this.mainTexId = -1; }
+    if (this.litTexId > 0) { wgpuTextureDestroy(this.litTexId); this.litTexId = -1; }
+    if (this.litOutTexId > 0) { wgpuTextureDestroy(this.litOutTexId); this.litOutTexId = -1; }
+    if (this.scratchA > 0) { wgpuTextureDestroy(this.scratchA); this.scratchA = -1; }
+    if (this.scratchB > 0) { wgpuTextureDestroy(this.scratchB); this.scratchB = -1; }
+  }
+}
+
+// =========================================================================
+// Game (Top-level Phaser 4 Game instance)
+// =========================================================================
+export class Game {
+  config: GameConfig;
+  textures: TextureManager;
+  registry: DataManager = new DataManager();
+  scene: SceneManager = new SceneManager();
+  renderer: WgpuRenderer;
+  timeMs: float64 = 0.0;
+  frameCount: int = 0;
+
+  constructor(config: GameConfig) {
+    this.config = config;
+    this.renderer = new WgpuRenderer(config.width, config.height, config.pixelArt);
+    this.textures = new TextureManager();
+    for (let i = 0; i < config.scenes.length; i++) {
+      this.scene.add(config.scenes[i]);
+    }
+    if (config.scenes.length > 0) {
+      this.scene.start(config.scenes[0].key);
+    }
+  }
+
+  createScene(key: string): Scene {
+    const s = new Scene(
+      key,
+      this.config.width * 1.0,
+      this.config.height * 1.0,
+      this.config.gravityY,
+      this.textures,
+      this.registry
+    );
+    s.cameras.main.setBackgroundColor(this.config.backgroundColor);
+    this.scene.add(s);
+    return s;
+  }
+
+  stepFrame(deltaMs: float64): int {
+    this.timeMs = this.timeMs + deltaMs;
+    this.frameCount += 1;
+    let totalCalls = 0;
+    for (let i = 0; i < this.scene.order.length; i++) {
+      const s = this.scene.getScene(this.scene.order[i]);
+      if (s === null) { continue; }
+      if (s.active && !s.paused) {
+        s.step(this.timeMs, deltaMs);
+      }
+      if (s.visible) {
+        totalCalls = totalCalls + this.renderer.renderScene(s);
+      }
+    }
+    return totalCalls;
+  }
+
+  runHeadless(frames: int): void {
+    const dt = 1000.0 / (this.config.targetFps > 0 ? this.config.targetFps * 1.0 : 60.0);
+    for (let i = 0; i < frames; i++) {
+      this.stepFrame(dt);
+    }
+  }
+
+  run(): void {
+    if (!wgpuWindowOpen(this.config.title, this.config.width, this.config.height, false)) {
+      this.runHeadless(60);
+      return;
+    }
+    const dt = 1000.0 / (this.config.targetFps > 0 ? this.config.targetFps * 1.0 : 60.0);
+    while (wgpuWindowIsOpen()) {
+      wgpuWindowPoll();
+      const evCount = wgpuWindowEventCount();
+      for (let i = 0; i < this.scene.order.length; i++) {
+        const s = this.scene.getScene(this.scene.order[i]);
+        if (s !== null && s.active) {
+          s.input.beginFrame();
+          for (let e = 0; e < evCount; e++) {
+            s.input.handleWgpuEvent(
+              wgpuWindowEventType(e),
+              wgpuWindowEventA(e),
+              wgpuWindowEventB(e),
+              s.add.displayList,
+              s.cameras.main
+            );
+          }
+        }
+      }
+      this.stepFrame(dt);
+      wgpuWindowPresent(this.renderer.mainTexId);
+      sleep(16);
+    }
+    wgpuWindowClose();
+  }
+
+  captureScreenshot(path: string): void {
+    this.renderer.captureScreenshot(path);
+  }
+
+  lastDrawCalls(): int {
+    return this.renderer.lastDrawCalls;
+  }
+
+  destroy(): void {
+    for (let i = 0; i < this.scene.order.length; i++) {
+      const s = this.scene.getScene(this.scene.order[i]);
+      if (s !== null) { s.shutdown(); }
+    }
+    this.renderer.destroy();
+    this.textures.destroyAll();
+    wgpuShutdown();
+  }
+}

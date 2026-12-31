@@ -1,0 +1,262 @@
+// eris-phaser/src/tweens.ers — Phaser 4 Tween, Timeline, and TweenManager.
+
+import { clamp01, linear, resolveEase } from "./math.ers";
+import { GameObject } from "./gameobjects.ers";
+
+export class Tween {
+  target: GameObject? = null;
+  prop: string = "x";
+  fromVal: float64 = 0.0;
+  toVal: float64 = 0.0;
+  currentVal: float64 = 0.0;
+  durationMs: float64 = 1000.0;
+  delayMs: float64 = 0.0;
+  holdMs: float64 = 0.0;
+  ease: string = "Linear";
+  yoyo: bool = false;
+  repeat: int = 0; // -1 = loop forever
+
+  elapsedMs: float64 = 0.0;
+  started: bool = false;
+  inReverse: bool = false;
+  holdTimerMs: float64 = 0.0;
+  repeatLeft: int = 0;
+  complete: bool = false;
+
+  onUpdate: ((val: float64) => void)? = null;
+  onComplete: (() => void)? = null;
+  onRepeat: (() => void)? = null;
+
+  constructor(
+    target: GameObject?,
+    prop: string,
+    toVal: float64,
+    durationMs: float64,
+    ease: string,
+    yoyo: bool,
+    repeat: int
+  ) {
+    this.target = target;
+    this.prop = prop;
+    this.toVal = toVal;
+    this.durationMs = durationMs > 1.0 ? durationMs : 1.0;
+    this.ease = ease.length > 0 ? ease : "Linear";
+    this.yoyo = yoyo;
+    this.repeat = repeat;
+    this.repeatLeft = repeat;
+    if (target !== null) {
+      this.fromVal = this.readProp(target);
+      this.currentVal = this.fromVal;
+    }
+  }
+
+  setDelay(ms: float64): Tween { this.delayMs = ms > 0.0 ? ms : 0.0; return this; }
+  setHold(ms: float64): Tween { this.holdMs = ms > 0.0 ? ms : 0.0; return this; }
+  setFrom(v: float64): Tween { this.fromVal = v; this.currentVal = v; return this; }
+  setOnUpdate(fn: (val: float64) => void): Tween { this.onUpdate = fn; return this; }
+  setOnComplete(fn: () => void): Tween { this.onComplete = fn; return this; }
+  setOnRepeat(fn: () => void): Tween { this.onRepeat = fn; return this; }
+
+  readProp(t: GameObject): float64 {
+    if (this.prop === "x") { return t.x; }
+    if (this.prop === "y") { return t.y; }
+    if (this.prop === "scaleX") { return t.scaleX; }
+    if (this.prop === "scaleY") { return t.scaleY; }
+    if (this.prop === "alpha") { return t.alpha; }
+    if (this.prop === "angle") { return t.angleDeg(); }
+    if (this.prop === "rotation") { return t.rotation; }
+    return 0.0;
+  }
+
+  writeProp(t: GameObject, v: float64): void {
+    if (this.prop === "x") { t.x = v; }
+    else if (this.prop === "y") { t.y = v; }
+    else if (this.prop === "scaleX") { t.scaleX = v; }
+    else if (this.prop === "scaleY") { t.scaleY = v; }
+    else if (this.prop === "alpha") { t.alpha = clamp01(v); }
+    else if (this.prop === "angle") { t.setAngle(v); }
+    else if (this.prop === "rotation") { t.rotation = v; }
+  }
+
+  stop(): void {
+    this.complete = true;
+  }
+
+  update(deltaMs: float64): void {
+    if (this.complete) { return; }
+    if (!this.started) {
+      this.delayMs = this.delayMs - deltaMs;
+      if (this.delayMs > 0.0) { return; }
+      this.started = true;
+      const t = this.target;
+      if (t !== null && this.prop !== "counter") {
+        this.fromVal = this.readProp(t);
+      }
+    }
+
+    if (this.holdTimerMs > 0.0) {
+      this.holdTimerMs = this.holdTimerMs - deltaMs;
+      return;
+    }
+
+    this.elapsedMs = this.elapsedMs + deltaMs;
+    const rawT = clamp01(this.elapsedMs / this.durationMs);
+    const dirT = this.inReverse ? (1.0 - rawT) : rawT;
+    const eased = resolveEase(this.ease, dirT);
+    const val = linear(this.fromVal, this.toVal, eased);
+    this.currentVal = val;
+
+    const tgt = this.target;
+    if (tgt !== null && this.prop !== "counter") {
+      this.writeProp(tgt, val);
+    }
+    const upd = this.onUpdate;
+    if (upd !== null) { upd(val); }
+
+    if (rawT >= 1.0) {
+      if (this.yoyo && !this.inReverse) {
+        this.inReverse = true;
+        this.elapsedMs = 0.0;
+        this.holdTimerMs = this.holdMs;
+        return;
+      }
+      if (this.repeatLeft === -1 || this.repeatLeft > 0) {
+        if (this.repeatLeft > 0) { this.repeatLeft -= 1; }
+        this.inReverse = false;
+        this.elapsedMs = 0.0;
+        const repCb = this.onRepeat;
+        if (repCb !== null) { repCb(); }
+        return;
+      }
+      this.complete = true;
+      const doneCb = this.onComplete;
+      if (doneCb !== null) { doneCb(); }
+    }
+  }
+}
+
+export class TimelineStep {
+  atMs: float64 = 0.0;
+  fired: bool = false;
+  fn: () => void;
+
+  constructor(atMs: float64, fn: () => void) {
+    this.atMs = atMs;
+    this.fn = fn;
+  }
+}
+
+export class Timeline {
+  steps: TimelineStep[] = [];
+  elapsedMs: float64 = 0.0;
+  playing: bool = false;
+  complete: bool = false;
+
+  add(atMs: float64, fn: () => void): Timeline {
+    this.steps.push(new TimelineStep(atMs, fn));
+    return this;
+  }
+
+  play(): Timeline {
+    this.playing = true;
+    this.elapsedMs = 0.0;
+    this.complete = false;
+    for (let i = 0; i < this.steps.length; i++) {
+      const s = this.steps[i];
+      s.fired = false;
+    }
+    return this;
+  }
+
+  stop(): void {
+    this.playing = false;
+  }
+
+  update(deltaMs: float64): void {
+    if (!this.playing || this.complete) { return; }
+    this.elapsedMs = this.elapsedMs + deltaMs;
+    let remaining = 0;
+    for (let i = 0; i < this.steps.length; i++) {
+      const s = this.steps[i];
+      if (!s.fired) {
+        if (this.elapsedMs >= s.atMs) {
+          s.fired = true;
+          s.fn();
+        } else {
+          remaining += 1;
+        }
+      }
+    }
+    if (remaining === 0) {
+      this.complete = true;
+      this.playing = false;
+    }
+  }
+}
+
+export class TweenManager {
+  tweens: Tween[] = [];
+  timelines: Timeline[] = [];
+
+  add(
+    target: GameObject,
+    prop: string,
+    toVal: float64,
+    durationMs: float64,
+    ease: string,
+    yoyo: bool,
+    repeat: int
+  ): Tween {
+    const tw = new Tween(target, prop, toVal, durationMs, ease, yoyo, repeat);
+    this.tweens.push(tw);
+    return tw;
+  }
+
+  addCounter(fromVal: float64, toVal: float64, durationMs: float64, ease: string, onUpdate: (val: float64) => void): Tween {
+    const tw = new Tween(null, "counter", toVal, durationMs, ease, false, 0);
+    tw.setFrom(fromVal);
+    tw.setOnUpdate(onUpdate);
+    this.tweens.push(tw);
+    return tw;
+  }
+
+  createTimeline(): Timeline {
+    const tl = new Timeline();
+    this.timelines.push(tl);
+    return tl;
+  }
+
+  killTweensOf(target: GameObject): void {
+    for (let i = 0; i < this.tweens.length; i++) {
+      if (this.tweens[i].target === target) {
+        this.tweens[i].stop();
+      }
+    }
+  }
+
+  activeCount(): int {
+    let c = 0;
+    for (let i = 0; i < this.tweens.length; i++) {
+      if (!this.tweens[i].complete) { c += 1; }
+    }
+    return c;
+  }
+
+  update(deltaMs: float64): void {
+    const kept: Tween[] = [];
+    for (let i = 0; i < this.tweens.length; i++) {
+      const tw = this.tweens[i];
+      tw.update(deltaMs);
+      if (!tw.complete) { kept.push(tw); }
+    }
+    this.tweens = kept;
+
+    const keptTl: Timeline[] = [];
+    for (let i = 0; i < this.timelines.length; i++) {
+      const tl = this.timelines[i];
+      tl.update(deltaMs);
+      if (!tl.complete) { keptTl.push(tl); }
+    }
+    this.timelines = keptTl;
+  }
+}

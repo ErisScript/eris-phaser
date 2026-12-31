@@ -1,0 +1,544 @@
+// eris-phaser/src/input_time_audio.ers — Keyboard, Pointer, InputPlugin, Clock, SoundManager, and Phaser 4 Actions.
+
+import { writeFileBytes } from "std:fs";
+import { toU8 } from "std:bytes";
+import {
+  WGPU_EVENT_KEY_DOWN,
+  WGPU_EVENT_KEY_UP,
+  WGPU_EVENT_MOUSE_MOVE,
+  WGPU_EVENT_MOUSE_DOWN,
+  WGPU_EVENT_MOUSE_UP,
+  WGPU_EVENT_WHEEL,
+} from "eris-wgpu";
+import { Color, TAU, colorFromHex, floorInt, clamp01, clampInt } from "./math.ers";
+import { EventEmitter } from "./events.ers";
+import { GRADIENT_LINEAR, BLEND_SCREEN, Filter } from "./render_nodes.ers";
+import { GameObject, GameObjectFactory, GradientData } from "./gameobjects.ers";
+import { Camera } from "./cameras.ers";
+
+// =========================================================================
+// Keyboard & Input Plugin
+// =========================================================================
+export const KEY_LEFT: int = 37;
+export const KEY_UP: int = 38;
+export const KEY_RIGHT: int = 39;
+export const KEY_DOWN: int = 40;
+export const KEY_SPACE: int = 32;
+export const KEY_ENTER: int = 13;
+export const KEY_ESC: int = 27;
+export const KEY_W: int = 87;
+export const KEY_A: int = 65;
+export const KEY_S: int = 83;
+export const KEY_D: int = 68;
+export const KEY_Z: int = 90;
+export const KEY_X: int = 88;
+
+export class Key {
+  keyCode: int = 0;
+  isDown: bool = false;
+  justDown: bool = false;
+  justUp: bool = false;
+
+  constructor(keyCode: int) {
+    this.keyCode = keyCode;
+  }
+
+  reset(): void {
+    this.isDown = false;
+    this.justDown = false;
+    this.justUp = false;
+  }
+}
+
+export class CursorKeys {
+  up: Key;
+  down: Key;
+  left: Key;
+  right: Key;
+  space: Key;
+
+  constructor(up: Key, down: Key, left: Key, right: Key, space: Key) {
+    this.up = up;
+    this.down = down;
+    this.left = left;
+    this.right = right;
+    this.space = space;
+  }
+}
+
+export class KeyboardPlugin {
+  keys: Map<int, Key> = new Map<int, Key>();
+  tracked: Key[] = [];
+  events: EventEmitter = new EventEmitter();
+
+  addKey(keyCode: int): Key {
+    const existing = this.keys.get(keyCode);
+    if (existing !== null) { return existing; }
+    const k = new Key(keyCode);
+    this.keys.set(keyCode, k);
+    this.tracked.push(k);
+    return k;
+  }
+
+  createCursorKeys(): CursorKeys {
+    return new CursorKeys(
+      this.addKey(KEY_UP),
+      this.addKey(KEY_DOWN),
+      this.addKey(KEY_LEFT),
+      this.addKey(KEY_RIGHT),
+      this.addKey(KEY_SPACE)
+    );
+  }
+
+  beginFrame(): void {
+    for (let i = 0; i < this.tracked.length; i++) {
+      const k = this.tracked[i];
+      k.justDown = false;
+      k.justUp = false;
+    }
+  }
+
+  injectKeyDown(keyCode: int): void {
+    const k = this.addKey(keyCode);
+    if (!k.isDown) {
+      k.isDown = true;
+      k.justDown = true;
+      this.events.emit("keydown", `${keyCode}`);
+    }
+  }
+
+  injectKeyUp(keyCode: int): void {
+    const k = this.addKey(keyCode);
+    if (k.isDown) {
+      k.isDown = false;
+      k.justUp = true;
+      this.events.emit("keyup", `${keyCode}`);
+    }
+  }
+
+  isKeyDown(keyCode: int): bool {
+    const k = this.keys.get(keyCode);
+    return k !== null ? k.isDown : false;
+  }
+}
+
+export class Pointer {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  worldX: float64 = 0.0;
+  worldY: float64 = 0.0;
+  isDown: bool = false;
+  justDown: bool = false;
+  justUp: bool = false;
+  button: int = 0;
+  deltaY: float64 = 0.0;
+}
+
+export class InputPlugin {
+  keyboard: KeyboardPlugin = new KeyboardPlugin();
+  activePointer: Pointer = new Pointer();
+  events: EventEmitter = new EventEmitter();
+
+  beginFrame(): void {
+    this.keyboard.beginFrame();
+    const pt = this.activePointer;
+    pt.justDown = false;
+    pt.justUp = false;
+    pt.deltaY = 0.0;
+  }
+
+  handleWgpuEvent(evType: int, a: int, b: int, objects: GameObject[], cam: Camera): void {
+    if (evType === WGPU_EVENT_KEY_DOWN) {
+      this.keyboard.injectKeyDown(a);
+    } else if (evType === WGPU_EVENT_KEY_UP) {
+      this.keyboard.injectKeyUp(a);
+    } else if (evType === WGPU_EVENT_MOUSE_MOVE) {
+      this.injectPointerMove(a * 1.0, b * 1.0, objects, cam);
+    } else if (evType === WGPU_EVENT_MOUSE_DOWN) {
+      this.injectPointerDown(a * 1.0, b * 1.0, 0, objects, cam);
+    } else if (evType === WGPU_EVENT_MOUSE_UP) {
+      this.injectPointerUp(a * 1.0, b * 1.0, 0, objects, cam);
+    } else if (evType === WGPU_EVENT_WHEEL) {
+      const pt = this.activePointer;
+      pt.deltaY = b * 1.0;
+      this.events.emit("wheel", `${b}`);
+    }
+  }
+
+  injectPointerMove(sx: float64, sy: float64, objects: GameObject[], cam: Camera): void {
+    const pt = this.activePointer;
+    pt.x = sx;
+    pt.y = sy;
+    const wp = cam.getWorldPoint(sx, sy);
+    pt.worldX = wp.x;
+    pt.worldY = wp.y;
+    for (let i = objects.length - 1; i >= 0; i--) {
+      const obj = objects[i];
+      if (!obj.interactive || !obj.visible) { continue; }
+      const hit = obj.hitContains(wp.x, wp.y);
+      if (hit && !obj.isHovered) {
+        obj.isHovered = true;
+        obj.emit("pointerover", obj.name);
+      } else if (!hit && obj.isHovered) {
+        obj.isHovered = false;
+        obj.emit("pointerout", obj.name);
+      }
+    }
+    this.events.emit("pointermove", `${floorInt(sx)},${floorInt(sy)}`);
+  }
+
+  injectPointerDown(sx: float64, sy: float64, button: int, objects: GameObject[], cam: Camera): void {
+    const pt = this.activePointer;
+    pt.x = sx;
+    pt.y = sy;
+    pt.button = button;
+    pt.isDown = true;
+    pt.justDown = true;
+    const wp = cam.getWorldPoint(sx, sy);
+    pt.worldX = wp.x;
+    pt.worldY = wp.y;
+    for (let i = objects.length - 1; i >= 0; i--) {
+      const obj = objects[i];
+      if (!obj.interactive || !obj.visible) { continue; }
+      if (obj.hitContains(wp.x, wp.y)) {
+        obj.emit("pointerdown", obj.name);
+        this.events.emit("gameobjectdown", obj.name);
+        break;
+      }
+    }
+    this.events.emit("pointerdown", `${floorInt(sx)},${floorInt(sy)}`);
+  }
+
+  injectPointerUp(sx: float64, sy: float64, button: int, objects: GameObject[], cam: Camera): void {
+    const pt = this.activePointer;
+    pt.x = sx;
+    pt.y = sy;
+    pt.button = button;
+    pt.isDown = false;
+    pt.justUp = true;
+    const wp = cam.getWorldPoint(sx, sy);
+    pt.worldX = wp.x;
+    pt.worldY = wp.y;
+    for (let i = objects.length - 1; i >= 0; i--) {
+      const obj = objects[i];
+      if (!obj.interactive || !obj.visible) { continue; }
+      if (obj.hitContains(wp.x, wp.y)) {
+        obj.emit("pointerup", obj.name);
+        break;
+      }
+    }
+    this.events.emit("pointerup", `${floorInt(sx)},${floorInt(sy)}`);
+  }
+}
+
+// =========================================================================
+// Clock & TimerEvent
+// =========================================================================
+export class TimerEvent {
+  delayMs: float64 = 1000.0;
+  elapsedMs: float64 = 0.0;
+  loop: bool = false;
+  repeatLeft: int = 0;
+  removed: bool = false;
+  callback: () => void;
+
+  constructor(delayMs: float64, loop: bool, repeat: int, cb: () => void) {
+    this.delayMs = delayMs > 0.0 ? delayMs : 1.0;
+    this.loop = loop;
+    this.repeatLeft = repeat;
+    this.callback = cb;
+  }
+
+  remove(): void {
+    this.removed = true;
+  }
+}
+
+export class Clock {
+  nowMs: float64 = 0.0;
+  events: TimerEvent[] = [];
+
+  addEvent(delayMs: float64, loop: bool, repeat: int, cb: () => void): TimerEvent {
+    const ev = new TimerEvent(delayMs, loop, repeat, cb);
+    this.events.push(ev);
+    return ev;
+  }
+
+  delayedCall(delayMs: float64, cb: () => void): TimerEvent {
+    return this.addEvent(delayMs, false, 0, cb);
+  }
+
+  removeAllEvents(): void {
+    this.events = [];
+  }
+
+  update(deltaMs: float64): void {
+    this.nowMs = this.nowMs + deltaMs;
+    const kept: TimerEvent[] = [];
+    for (let i = 0; i < this.events.length; i++) {
+      const ev = this.events[i];
+      if (ev.removed) { continue; }
+      ev.elapsedMs = ev.elapsedMs + deltaMs;
+      if (ev.elapsedMs >= ev.delayMs) {
+        ev.elapsedMs = ev.elapsedMs - ev.delayMs;
+        ev.callback();
+        if (ev.loop) {
+          kept.push(ev);
+        } else if (ev.repeatLeft > 0) {
+          ev.repeatLeft -= 1;
+          kept.push(ev);
+        } else {
+          ev.removed = true;
+        }
+      } else {
+        kept.push(ev);
+      }
+    }
+    this.events = kept;
+  }
+}
+
+// =========================================================================
+// Sound Manager (16-bit PCM WAV synthesis)
+// =========================================================================
+function pushU16LE(out: uint8[], v: int): void {
+  out.push(toU8(v & 255));
+  out.push(toU8((v >> 8) & 255));
+}
+
+function pushU32LE(out: uint8[], v: int): void {
+  out.push(toU8(v & 255));
+  out.push(toU8((v >> 8) & 255));
+  out.push(toU8((v >> 16) & 255));
+  out.push(toU8((v >> 24) & 255));
+}
+
+export function encodeWav16(samples: float64[], sampleRate: int): uint8[] {
+  const n = samples.length;
+  const dataSize = n * 2;
+  const out: uint8[] = [];
+  // "RIFF"
+  out.push(toU8(82)); out.push(toU8(73)); out.push(toU8(70)); out.push(toU8(70));
+  pushU32LE(out, 36 + dataSize);
+  // "WAVE"
+  out.push(toU8(87)); out.push(toU8(65)); out.push(toU8(86)); out.push(toU8(69));
+  // "fmt "
+  out.push(toU8(102)); out.push(toU8(109)); out.push(toU8(116)); out.push(toU8(32));
+  pushU32LE(out, 16);
+  pushU16LE(out, 1); // PCM
+  pushU16LE(out, 1); // mono
+  pushU32LE(out, sampleRate);
+  pushU32LE(out, sampleRate * 2);
+  pushU16LE(out, 2);
+  pushU16LE(out, 16);
+  // "data"
+  out.push(toU8(100)); out.push(toU8(97)); out.push(toU8(116)); out.push(toU8(97));
+  pushU32LE(out, dataSize);
+  for (let i = 0; i < n; i++) {
+    let s = samples[i];
+    if (s > 1.0) { s = 1.0; }
+    if (s < -1.0) { s = -1.0; }
+    let iv = floorInt(s * 32767.0 + (s >= 0.0 ? 0.5 : -0.5));
+    if (iv < 0) { iv = iv + 65536; }
+    pushU16LE(out, iv);
+  }
+  return out;
+}
+
+export function synthTone(freq: float64, durationSec: float64, sampleRate: int): float64[] {
+  const n = floorInt(durationSec * (sampleRate * 1.0));
+  const out: float64[] = [];
+  for (let i = 0; i < n; i++) {
+    const t = (i * 1.0) / (sampleRate * 1.0);
+    const env = clamp01(1.0 - (i * 1.0) / (n > 0 ? n * 1.0 : 1.0));
+    out.push(Math.sin(t * freq * TAU) * env * 0.45);
+  }
+  return out;
+}
+
+export function synthJump(sampleRate: int): float64[] {
+  const n = floorInt(0.16 * (sampleRate * 1.0));
+  const out: float64[] = [];
+  let phase = 0.0;
+  for (let i = 0; i < n; i++) {
+    const frac = (i * 1.0) / (n > 0 ? n * 1.0 : 1.0);
+    const freq = 240.0 + frac * 420.0;
+    phase = phase + (freq / (sampleRate * 1.0)) * TAU;
+    out.push(Math.sin(phase) * (1.0 - frac) * 0.4);
+  }
+  return out;
+}
+
+export function synthCoin(sampleRate: int): float64[] {
+  const n = floorInt(0.22 * (sampleRate * 1.0));
+  const out: float64[] = [];
+  for (let i = 0; i < n; i++) {
+    const frac = (i * 1.0) / (n > 0 ? n * 1.0 : 1.0);
+    const freq = frac < 0.35 ? 987.77 : 1318.51;
+    const t = (i * 1.0) / (sampleRate * 1.0);
+    out.push(Math.sin(t * freq * TAU) * (1.0 - frac) * 0.4);
+  }
+  return out;
+}
+
+export class SoundHandle {
+  key: string = "";
+  volume: float64 = 1.0;
+  muted: bool = false;
+  isPlaying: bool = false;
+  samples: float64[] = [];
+  sampleRate: int = 22050;
+
+  constructor(key: string, samples: float64[], sampleRate: int) {
+    this.key = key;
+    this.samples = samples;
+    this.sampleRate = sampleRate;
+  }
+
+  play(): SoundHandle { this.isPlaying = true; return this; }
+  stop(): SoundHandle { this.isPlaying = false; return this; }
+  setVolume(v: float64): SoundHandle { this.volume = clamp01(v); return this; }
+  setMute(m: bool): SoundHandle { this.muted = m; return this; }
+
+  exportWav(path: string): void {
+    const wav = encodeWav16(this.samples, this.sampleRate);
+    writeFileBytes(path, wav);
+  }
+}
+
+export class SoundManager {
+  sounds: Map<string, SoundHandle> = new Map<string, SoundHandle>();
+  mute: bool = false;
+  volume: float64 = 1.0;
+
+  add(key: string, samples: float64[], sampleRate: int): SoundHandle {
+    const h = new SoundHandle(key, samples, sampleRate);
+    this.sounds.set(key, h);
+    return h;
+  }
+
+  play(key: string): bool {
+    const h = this.sounds.get(key);
+    if (h === null) { return false; }
+    h.play();
+    return true;
+  }
+
+  get(key: string): SoundHandle? {
+    return this.sounds.get(key);
+  }
+
+  setMute(m: bool): void { this.mute = m; }
+  setVolume(v: float64): void { this.volume = clamp01(v); }
+}
+
+// =========================================================================
+// Phaser 4 Actions (including official v4 replacements for Bloom/Shine/Circle FX)
+// =========================================================================
+export function actionGridAlign(items: GameObject[], cols: int, cellW: float64, cellH: float64, x: float64, y: float64): void {
+  const w = cols > 0 ? cols : 1;
+  for (let i = 0; i < items.length; i++) {
+    const c = i % w;
+    const r = (i - c) / w;
+    const it = items[i];
+    it.x = x + (c * 1.0) * cellW;
+    it.y = y + (r * 1.0) * cellH;
+  }
+}
+
+export function actionPlaceOnCircle(items: GameObject[], cx: float64, cy: float64, radius: float64): void {
+  const n = items.length;
+  if (n === 0) { return; }
+  for (let i = 0; i < n; i++) {
+    const ang = ((i * 1.0) / (n * 1.0)) * TAU;
+    const it = items[i];
+    it.x = cx + Math.cos(ang) * radius;
+    it.y = cy + Math.sin(ang) * radius;
+  }
+}
+
+export function actionPlaceOnLine(items: GameObject[], x1: float64, y1: float64, x2: float64, y2: float64): void {
+  const n = items.length;
+  if (n === 0) { return; }
+  for (let i = 0; i < n; i++) {
+    const t = n === 1 ? 0.0 : (i * 1.0) / ((n - 1) * 1.0);
+    const it = items[i];
+    it.x = x1 + (x2 - x1) * t;
+    it.y = y1 + (y2 - y1) * t;
+  }
+}
+
+export function actionRotateAround(items: GameObject[], cx: float64, cy: float64, angleRad: float64): void {
+  const cs = Math.cos(angleRad);
+  const sn = Math.sin(angleRad);
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const dx = it.x - cx;
+    const dy = it.y - cy;
+    it.x = cx + dx * cs - dy * sn;
+    it.y = cy + dx * sn + dy * cs;
+  }
+}
+
+export function actionSetAlpha(items: GameObject[], alpha: float64): void {
+  for (let i = 0; i < items.length; i++) { items[i].setAlpha(alpha); }
+}
+
+export function actionSetDepth(items: GameObject[], depth: float64): void {
+  for (let i = 0; i < items.length; i++) { items[i].setDepth(depth); }
+}
+
+export function actionSetTint(items: GameObject[], hex: int): void {
+  for (let i = 0; i < items.length; i++) { items[i].setTint(hex); }
+}
+
+export function actionIncX(items: GameObject[], dx: float64): void {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    it.x = it.x + dx;
+  }
+}
+
+export function actionIncY(items: GameObject[], dy: float64): void {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    it.y = it.y + dy;
+  }
+}
+
+// Phaser 4 replacement for v3 Bloom FX
+export function addEffectBloom(target: GameObject, strength: float64, radius: float64): Filter {
+  target.enableFilters();
+  return target.filters.addBloom(strength, radius);
+}
+
+// Phaser 4 replacement for v3 Camera Bloom FX
+export function addCameraEffectBloom(cam: Camera, strength: float64, radius: float64): Filter {
+  return cam.filters.addBloom(strength, radius);
+}
+
+// Phaser 4 replacement for v3 Shine FX (creates a linear Gradient overlay blended onto target)
+export function addEffectShine(factory: GameObjectFactory, target: GameObject, hex: int, alpha: float64): GameObject {
+  const g = factory.gradient(target.x, target.y, target.displayWidth(), target.displayHeight(), GRADIENT_LINEAR);
+  const gdRaw = g.gradient;
+  if (gdRaw !== null) {
+    const gd: GradientData = gdRaw;
+    gd.fromX = 0.0; gd.fromY = 0.0;
+    gd.toX = 1.0; gd.toY = 1.0;
+    gd.stop0 = new Color(1.0, 1.0, 1.0, 0.0);
+    gd.stop1 = new Color(1.0, 1.0, 1.0, 0.0);
+    const sc = colorFromHex(hex);
+    sc.a = clamp01(alpha);
+    gd.stop2 = sc;
+    gd.stop3 = new Color(1.0, 1.0, 1.0, 0.0);
+  }
+  g.setBlendMode(BLEND_SCREEN);
+  g.setDepth(target.depth + 0.01);
+  return g;
+}
+
+// Phaser 4 replacement for v3 Circle / Geometry Mask FX
+export function addMaskShape(target: GameObject, maskTexId: int, invert: bool): Filter {
+  target.enableFilters();
+  return target.filters.addMask(maskTexId, invert);
+}

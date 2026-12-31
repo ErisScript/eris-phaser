@@ -1,0 +1,1158 @@
+// eris-phaser/src/gameobjects.ers — Unified Phaser 4 GameObject, Factory, Group,
+// and Phaser 4 objects: Gradient, Noise, SpriteGPULayer, TilemapGPULayer, Shader,
+// NineSlice (tileX/tileY), TileSprite (atlas+rotation), CaptureFrame, Stamp, Particles, Graphics.
+
+import {
+  wgpuShaderCreate,
+  wgpuShaderDestroy,
+  wgpuShaderSetVec4,
+  wgpuTextureCreate,
+  wgpuTextureDestroy,
+  wgpuTextureClear,
+  wgpuTextureSetPixel,
+  wgpuTextureUpload,
+  wgpuDrawTexturedQuad,
+  wgpuDrawRectShader,
+  wgpuDrawRectShader4,
+  wgpuDrawRect,
+  wgpuDrawCircle,
+  wgpuDrawLine,
+  wgpuDrawText,
+  wgpuTriBegin,
+  wgpuTriVertex,
+  wgpuTriIndex,
+  wgpuTriDraw,
+  WGPU_BLEND_SOURCE_OVER,
+  WGPU_BLEND_COPY,
+  WGPU_FILTER_LINEAR,
+  WGPU_FILTER_NEAREST,
+  WGPU_ADDRESS_CLAMP_TO_EDGE,
+} from "eris-wgpu";
+import { Color, Vector2, Vector4, colorFromHex, colorFromHexA, clamp01, clampInt, floorInt } from "./math.ers";
+import { EventEmitter, DataManager } from "./events.ers";
+import { Texture, TextureManager } from "./textures.ers";
+import { AnimationState, AnimationManager } from "./animations.ers";
+import {
+  TINT_MULTIPLY,
+  BLEND_NORMAL,
+  GRADIENT_LINEAR,
+  GRADIENT_EXTEND,
+  NOISE_SIMPLEX_2D,
+  FilterList,
+} from "./render_nodes.ers";
+
+// =========================================================================
+// ArcadeBody (placed here so GameObject stays in an acyclic import DAG)
+// =========================================================================
+export class ArcadeBody {
+  enable: bool = true;
+  isStatic: bool = false;
+  immovable: bool = false;
+  allowGravity: bool = true;
+  collideWorldBounds: bool = false;
+
+  width: float64 = 32.0;
+  height: float64 = 32.0;
+  offsetX: float64 = 0.0;
+  offsetY: float64 = 0.0;
+
+  velocity: Vector2 = new Vector2(0.0, 0.0);
+  acceleration: Vector2 = new Vector2(0.0, 0.0);
+  gravity: Vector2 = new Vector2(0.0, 0.0);
+  drag: Vector2 = new Vector2(0.0, 0.0);
+  maxVelocity: Vector2 = new Vector2(10000.0, 10000.0);
+  bounce: Vector2 = new Vector2(0.0, 0.0);
+
+  touchingUp: bool = false;
+  touchingDown: bool = false;
+  touchingLeft: bool = false;
+  touchingRight: bool = false;
+  blockedUp: bool = false;
+  blockedDown: bool = false;
+  blockedLeft: bool = false;
+  blockedRight: bool = false;
+  wasTouchingDown: bool = false;
+  onFloor(): bool { return this.blockedDown || this.touchingDown; }
+
+  constructor(width: float64, height: float64, isStatic: bool) {
+    this.width = width > 0.0 ? width : 1.0;
+    this.height = height > 0.0 ? height : 1.0;
+    this.isStatic = isStatic;
+    if (isStatic) {
+      this.immovable = true;
+      this.allowGravity = false;
+    }
+  }
+
+  resetFlags(): void {
+    this.wasTouchingDown = this.touchingDown || this.blockedDown;
+    this.touchingUp = false;
+    this.touchingDown = false;
+    this.touchingLeft = false;
+    this.touchingRight = false;
+    this.blockedUp = false;
+    this.blockedDown = false;
+    this.blockedLeft = false;
+    this.blockedRight = false;
+  }
+
+  setVelocity(vx: float64, vy: float64): ArcadeBody {
+    this.velocity.set(vx, vy);
+    return this;
+  }
+
+  setVelocityX(vx: float64): ArcadeBody {
+    const v = this.velocity;
+    v.x = vx;
+    return this;
+  }
+
+  setVelocityY(vy: float64): ArcadeBody {
+    const v = this.velocity;
+    v.y = vy;
+    return this;
+  }
+
+  setAcceleration(ax: float64, ay: float64): ArcadeBody {
+    this.acceleration.set(ax, ay);
+    return this;
+  }
+
+  setGravity(gx: float64, gy: float64): ArcadeBody {
+    this.gravity.set(gx, gy);
+    return this;
+  }
+
+  setGravityY(gy: float64): ArcadeBody {
+    const g = this.gravity;
+    g.y = gy;
+    return this;
+  }
+
+  setDrag(dx: float64, dy: float64): ArcadeBody {
+    this.drag.set(dx, dy);
+    return this;
+  }
+
+  setMaxVelocity(mx: float64, my: float64): ArcadeBody {
+    this.maxVelocity.set(mx, my);
+    return this;
+  }
+
+  setBounce(bx: float64, by: float64): ArcadeBody {
+    this.bounce.set(bx, by);
+    return this;
+  }
+
+  setSize(w: float64, h: float64): ArcadeBody {
+    this.width = w > 0.0 ? w : 1.0;
+    this.height = h > 0.0 ? h : 1.0;
+    return this;
+  }
+
+  setOffset(ox: float64, oy: float64): ArcadeBody {
+    this.offsetX = ox;
+    this.offsetY = oy;
+    return this;
+  }
+
+  setImmovable(v: bool): ArcadeBody {
+    this.immovable = v;
+    return this;
+  }
+
+  setAllowGravity(v: bool): ArcadeBody {
+    this.allowGravity = v;
+    return this;
+  }
+
+  setCollideWorldBounds(v: bool): ArcadeBody {
+    this.collideWorldBounds = v;
+    return this;
+  }
+}
+
+// =========================================================================
+// Feature Payload Classes for Phaser 4 Game Objects
+// =========================================================================
+export class GraphicsCmd {
+  kind: string = "fillRect";
+  x0: float64 = 0.0;
+  y0: float64 = 0.0;
+  x1: float64 = 0.0;
+  y1: float64 = 0.0;
+  x2: float64 = 0.0;
+  y2: float64 = 0.0;
+  radius: float64 = 0.0;
+  lineWidth: float64 = 1.0;
+  color: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  stroke: bool = false;
+
+  constructor(kind: string) {
+    this.kind = kind;
+  }
+}
+
+export class GraphicsData {
+  commands: GraphicsCmd[] = [];
+  fillColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  lineColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  lineWidth: float64 = 1.0;
+
+  clear(): void {
+    this.commands = [];
+  }
+
+  setFillStyle(hex: int, alpha: float64): void {
+    this.fillColor = colorFromHexA(hex, alpha);
+  }
+
+  setLineStyle(width: float64, hex: int, alpha: float64): void {
+    this.lineWidth = width > 0.0 ? width : 1.0;
+    this.lineColor = colorFromHexA(hex, alpha);
+  }
+
+  fillRect(x: float64, y: float64, w: float64, h: float64): void {
+    const c = new GraphicsCmd("rect");
+    c.x0 = x; c.y0 = y; c.x1 = w; c.y1 = h;
+    c.color = this.fillColor.clone();
+    c.stroke = false;
+    this.commands.push(c);
+  }
+
+  strokeRect(x: float64, y: float64, w: float64, h: float64): void {
+    const c = new GraphicsCmd("rect");
+    c.x0 = x; c.y0 = y; c.x1 = w; c.y1 = h;
+    c.lineWidth = this.lineWidth;
+    c.color = this.lineColor.clone();
+    c.stroke = true;
+    this.commands.push(c);
+  }
+
+  fillRoundedRect(x: float64, y: float64, w: float64, h: float64, r: float64): void {
+    const c = new GraphicsCmd("rrect");
+    c.x0 = x; c.y0 = y; c.x1 = w; c.y1 = h; c.radius = r;
+    c.color = this.fillColor.clone();
+    c.stroke = false;
+    this.commands.push(c);
+  }
+
+  fillCircle(cx: float64, cy: float64, r: float64): void {
+    const c = new GraphicsCmd("circle");
+    c.x0 = cx; c.y0 = cy; c.radius = r;
+    c.color = this.fillColor.clone();
+    c.stroke = false;
+    this.commands.push(c);
+  }
+
+  strokeCircle(cx: float64, cy: float64, r: float64): void {
+    const c = new GraphicsCmd("circle");
+    c.x0 = cx; c.y0 = cy; c.radius = r;
+    c.lineWidth = this.lineWidth;
+    c.color = this.lineColor.clone();
+    c.stroke = true;
+    this.commands.push(c);
+  }
+
+  lineBetween(x1: float64, y1: float64, x2: float64, y2: float64): void {
+    const c = new GraphicsCmd("line");
+    c.x0 = x1; c.y0 = y1; c.x1 = x2; c.y1 = y2;
+    c.lineWidth = this.lineWidth;
+    c.color = this.lineColor.clone();
+    this.commands.push(c);
+  }
+
+  fillTriangle(x1: float64, y1: float64, x2: float64, y2: float64, x3: float64, y3: float64): void {
+    const c = new GraphicsCmd("tri");
+    c.x0 = x1; c.y0 = y1; c.x1 = x2; c.y1 = y2; c.x2 = x3; c.y2 = y3;
+    c.color = this.fillColor.clone();
+    this.commands.push(c);
+  }
+}
+
+export class Particle {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  vx: float64 = 0.0;
+  vy: float64 = 0.0;
+  life: float64 = 0.0;
+  maxLife: float64 = 1.0;
+  size: float64 = 4.0;
+  endSize: float64 = 0.0;
+  color: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  alpha: float64 = 1.0;
+  active: bool = false;
+}
+
+export class ParticleData {
+  particles: Particle[] = [];
+  gravityY: float64 = 120.0;
+  speedMin: float64 = 30.0;
+  speedMax: float64 = 120.0;
+  lifespanSec: float64 = 0.8;
+  sizeStart: float64 = 6.0;
+  sizeEnd: float64 = 1.0;
+  tint: Color = colorFromHex(0xffe066);
+  emitting: bool = false;
+  rateMs: float64 = 50.0;
+  accumMs: float64 = 0.0;
+  rngState: int = 987654321;
+
+  nextRand(): float64 {
+    let x = this.rngState & 0x7fffffff;
+    x = (x ^ ((x << 13) & 0x7fffffff)) & 0x7fffffff;
+    x = (x ^ (x >> 17)) & 0x7fffffff;
+    x = (x ^ ((x << 5) & 0x7fffffff)) & 0x7fffffff;
+    this.rngState = x === 0 ? 1 : x;
+    return (this.rngState * 1.0) / 2147483648.0;
+  }
+
+  emitAt(x: float64, y: float64, count: int): void {
+    for (let i = 0; i < count; i++) {
+      const p = new Particle();
+      p.x = x;
+      p.y = y;
+      const ang = this.nextRand() * 6.283185307179586;
+      const spd = this.speedMin + this.nextRand() * (this.speedMax - this.speedMin);
+      p.vx = Math.cos(ang) * spd;
+      p.vy = Math.sin(ang) * spd - 30.0;
+      p.maxLife = this.lifespanSec * (0.6 + this.nextRand() * 0.6);
+      p.life = p.maxLife;
+      p.size = this.sizeStart;
+      p.endSize = this.sizeEnd;
+      p.color = this.tint.clone();
+      p.alpha = 1.0;
+      p.active = true;
+      this.particles.push(p);
+    }
+  }
+
+  update(deltaSec: float64, ox: float64, oy: float64): void {
+    if (this.emitting) {
+      this.accumMs = this.accumMs + deltaSec * 1000.0;
+      while (this.accumMs >= this.rateMs) {
+        this.accumMs = this.accumMs - this.rateMs;
+        this.emitAt(ox, oy, 1);
+      }
+    }
+    const kept: Particle[] = [];
+    for (let i = 0; i < this.particles.length; i++) {
+      const p = this.particles[i];
+      if (!p.active) { continue; }
+      p.life = p.life - deltaSec;
+      if (p.life <= 0.0) { continue; }
+      p.vy = p.vy + this.gravityY * deltaSec;
+      p.x = p.x + p.vx * deltaSec;
+      p.y = p.y + p.vy * deltaSec;
+      const t = 1.0 - (p.life / p.maxLife);
+      p.alpha = clamp01(1.0 - t);
+      p.size = this.sizeStart + (p.endSize - this.sizeStart) * t;
+      kept.push(p);
+    }
+    this.particles = kept;
+  }
+}
+
+export class GradientData {
+  shape: int = GRADIENT_LINEAR;
+  repeatMode: int = GRADIENT_EXTEND;
+  fromX: float64 = 0.0;
+  fromY: float64 = 0.0;
+  toX: float64 = 0.0;
+  toY: float64 = 1.0;
+  stop0: Color = colorFromHex(0x0b1026);
+  stop1: Color = colorFromHex(0x1e2a5a);
+  stop2: Color = colorFromHex(0x3a2c6e);
+  stop3: Color = colorFromHex(0x883b6e);
+
+  setStops4(c0: int, c1: int, c2: int, c3: int): GradientData {
+    this.stop0 = colorFromHex(c0);
+    this.stop1 = colorFromHex(c1);
+    this.stop2 = colorFromHex(c2);
+    this.stop3 = colorFromHex(c3);
+    return this;
+  }
+
+  setStops2(c0: int, c1: int): GradientData {
+    this.stop0 = colorFromHex(c0);
+    this.stop1 = this.stop0.lerp(colorFromHex(c1), 0.3333);
+    this.stop2 = this.stop0.lerp(colorFromHex(c1), 0.6667);
+    this.stop3 = colorFromHex(c1);
+    return this;
+  }
+}
+
+export class NoiseData {
+  mode: int = NOISE_SIMPLEX_2D;
+  scale: float64 = 5.0;
+  octaves: int = 3;
+  seed: float64 = 1.0;
+  scrollX: float64 = 0.0;
+  scrollY: float64 = 0.0;
+  time: float64 = 0.0;
+  speed: float64 = 0.8;
+  colorA: Color = colorFromHexA(0x0b132b, 0.0);
+  colorB: Color = colorFromHexA(0x22d3ee, 0.45);
+}
+
+// Phaser 4 SpriteGPULayer member (batched into 1 single GPU draw call)
+export class GpuSpriteMember {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  vx: float64 = 0.0;
+  vy: float64 = 0.0;
+  scaleX: float64 = 1.0;
+  scaleY: float64 = 1.0;
+  rotation: float64 = 0.0;
+  rotSpeed: float64 = 0.0;
+  alpha: float64 = 1.0;
+  color: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  phase: float64 = 0.0;
+  pulseSpeed: float64 = 0.0;
+  frameName: string = "__BASE";
+  scrollFactorX: float64 = 1.0;
+  scrollFactorY: float64 = 1.0;
+
+  constructor(x: float64, y: float64, scale: float64, color: Color) {
+    this.x = x;
+    this.y = y;
+    this.scaleX = scale;
+    this.scaleY = scale;
+    this.color = color;
+  }
+}
+
+export class GpuSpriteLayerData {
+  members: GpuSpriteMember[] = [];
+  wrapWidth: float64 = 0.0;
+  wrapHeight: float64 = 0.0;
+
+  addMember(m: GpuSpriteMember): GpuSpriteMember {
+    this.members.push(m);
+    return m;
+  }
+
+  addSimple(x: float64, y: float64, scale: float64, hex: int, alpha: float64): GpuSpriteMember {
+    const m = new GpuSpriteMember(x, y, scale, colorFromHexA(hex, alpha));
+    this.members.push(m);
+    return m;
+  }
+
+  clear(): void {
+    this.members = [];
+  }
+
+  count(): int {
+    return this.members.length;
+  }
+
+  update(deltaSec: float64): void {
+    for (let i = 0; i < this.members.length; i++) {
+      const m = this.members[i];
+      m.x = m.x + m.vx * deltaSec;
+      m.y = m.y + m.vy * deltaSec;
+      m.rotation = m.rotation + m.rotSpeed * deltaSec;
+      m.phase = m.phase + m.pulseSpeed * deltaSec;
+      if (this.wrapWidth > 0.0) {
+        if (m.x < 0.0) { m.x = m.x + this.wrapWidth; }
+        if (m.x >= this.wrapWidth) { m.x = m.x - this.wrapWidth; }
+      }
+      if (this.wrapHeight > 0.0) {
+        if (m.y < 0.0) { m.y = m.y + this.wrapHeight; }
+        if (m.y >= this.wrapHeight) { m.y = m.y - this.wrapHeight; }
+      }
+    }
+  }
+}
+
+// Phaser 4 TilemapGPULayer data (renders entire map as 1 single quad)
+export class TilemapGpuData {
+  mapWidth: int = 1;
+  mapHeight: int = 1;
+  tileWidth: int = 32;
+  tileHeight: int = 32;
+  tilesetKey: string = "__WHITE";
+  tilesetCount: int = 1;
+  dataTexId: int = -1;
+  tiles: int[] = []; // 0 = empty, 1..N = tileset index + 1
+
+  constructor(mapW: int, mapH: int, tileW: int, tileH: int, tilesetKey: string, tilesetCount: int, tiles: int[]) {
+    this.mapWidth = mapW > 0 ? mapW : 1;
+    this.mapHeight = mapH > 0 ? mapH : 1;
+    this.tileWidth = tileW > 0 ? tileW : 16;
+    this.tileHeight = tileH > 0 ? tileH : 16;
+    this.tilesetKey = tilesetKey;
+    this.tilesetCount = tilesetCount > 0 ? tilesetCount : 1;
+    this.tiles = tiles;
+    this.uploadDataTexture();
+  }
+
+  uploadDataTexture(): void {
+    if (this.dataTexId <= 0) {
+      this.dataTexId = wgpuTextureCreate(this.mapWidth, this.mapHeight);
+    }
+    let idx = 0;
+    for (let y = 0; y < this.mapHeight; y++) {
+      for (let x = 0; x < this.mapWidth; x++) {
+        const val = idx < this.tiles.length ? this.tiles[idx] : 0;
+        const clamped = val > 0 ? val : 0;
+        const lo = clamped & 255;
+        const hi = (clamped >> 8) & 255;
+        wgpuTextureSetPixel(this.dataTexId, x, y, lo, hi, 0, 255);
+        idx += 1;
+      }
+    }
+    wgpuTextureUpload(this.dataTexId);
+  }
+
+  setTileAt(x: int, y: int, rawId: int): void {
+    if (x < 0 || y < 0 || x >= this.mapWidth || y >= this.mapHeight) { return; }
+    const idx = y * this.mapWidth + x;
+    if (idx < this.tiles.length) {
+      this.tiles[idx] = rawId;
+      const clamped = rawId > 0 ? rawId : 0;
+      wgpuTextureSetPixel(this.dataTexId, x, y, clamped & 255, (clamped >> 8) & 255, 0, 255);
+      wgpuTextureUpload(this.dataTexId);
+    }
+  }
+
+  dispose(): void {
+    if (this.dataTexId > 0) {
+      wgpuTextureDestroy(this.dataTexId);
+      this.dataTexId = -1;
+    }
+  }
+}
+
+// Phaser 4 ShaderQuadConfig
+export class ShaderQuadData {
+  wgslBody: string = "";
+  shaderId: int = -1;
+  uniforms: Vector4[] = [
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+    new Vector4(0.0, 0.0, 0.0, 0.0),
+  ];
+  texKeys: string[] = [];
+
+  constructor(wgslBody: string) {
+    this.wgslBody = wgslBody;
+    this.shaderId = wgpuShaderCreate(wgslBody);
+  }
+
+  setUniform(slot: int, x: float64, y: float64, z: float64, w: float64): void {
+    if (slot < 0 || slot >= 8) { return; }
+    this.uniforms[slot].set(x, y, z, w);
+    if (this.shaderId > 0) {
+      wgpuShaderSetVec4(this.shaderId, slot, x, y, z, w);
+    }
+  }
+
+  dispose(): void {
+    if (this.shaderId > 0) {
+      wgpuShaderDestroy(this.shaderId);
+      this.shaderId = -1;
+    }
+  }
+}
+
+export class NineSliceData {
+  leftWidth: float64 = 8.0;
+  rightWidth: float64 = 8.0;
+  topHeight: float64 = 8.0;
+  bottomHeight: float64 = 8.0;
+  tileX: bool = false; // Phaser 4 new param
+  tileY: bool = false; // Phaser 4 new param
+}
+
+export class TileSpriteData {
+  tilePositionX: float64 = 0.0;
+  tilePositionY: float64 = 0.0;
+  tileScaleX: float64 = 1.0;
+  tileScaleY: float64 = 1.0;
+  tileRotation: float64 = 0.0; // Phaser 4 new feature
+}
+
+// =========================================================================
+// Unified GameObject
+// =========================================================================
+export class GameObject {
+  type: string = "Image";
+  name: string = "";
+  active: bool = true;
+  visible: bool = true;
+
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  originX: float64 = 0.5;
+  originY: float64 = 0.5;
+  width: float64 = 32.0;
+  height: float64 = 32.0;
+  scaleX: float64 = 1.0;
+  scaleY: float64 = 1.0;
+  rotation: float64 = 0.0; // radians
+  alpha: float64 = 1.0;
+  depth: float64 = 0.0;
+  scrollFactorX: float64 = 1.0;
+  scrollFactorY: float64 = 1.0;
+  flipX: bool = false;
+  flipY: bool = false;
+  blendMode: int = BLEND_NORMAL;
+
+  // Texture / Frame
+  textureKey: string = "__WHITE";
+  frameName: string = "__BASE";
+
+  // Phaser 4 Tint System (6 modes)
+  hasTint: bool = false;
+  tintColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  tintMode: int = TINT_MULTIPLY;
+
+  // Phaser 4 Lighting & Unified Filters
+  lightingEnabled: bool = false;
+  filtersEnabled: bool = false;
+  filters: FilterList = new FilterList();
+
+  // Shapes
+  fillColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  hasFill: bool = true;
+  strokeColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  strokeWidth: float64 = 0.0;
+  cornerRadius: float64 = 0.0; // Phaser 4 RectangleShape.setRounded()
+  lineEndX: float64 = 0.0;
+  lineEndY: float64 = 0.0;
+  polygonPoints: Vector2[] = [];
+
+  // Text
+  textContent: string = "";
+  fontScale: float64 = 1.5;
+  textColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  textBgColor: Color? = null;
+  textPadding: float64 = 0.0;
+
+  // Render Nodes (Phaser 4)
+  defaultRenderNodes: Map<string, string> = new Map<string, string>();
+  customRenderNodes: Map<string, string> = new Map<string, string>();
+
+  // Children (Container / Layer)
+  children: GameObject[] = [];
+
+  // Subsystems & Feature Payloads
+  events: EventEmitter = new EventEmitter();
+  data: DataManager = new DataManager();
+  anims: AnimationState? = null;
+  body: ArcadeBody? = null;
+  graphics: GraphicsData? = null;
+  particles: ParticleData? = null;
+  gradient: GradientData? = null;
+  noise: NoiseData? = null;
+  gpuSprites: GpuSpriteLayerData? = null;
+  tilemapGpu: TilemapGpuData? = null;
+  shaderData: ShaderQuadData? = null;
+  nineSlice: NineSliceData? = null;
+  tileSprite: TileSpriteData? = null;
+  renderTexKey: string = "";
+  stampTargetKey: string = "";
+
+  // Input
+  interactive: bool = false;
+  isHovered: bool = false;
+
+  constructor(objType: string, x: float64, y: float64) {
+    this.type = objType;
+    this.x = x;
+    this.y = y;
+    this.defaultRenderNodes.set("Submitter", "BatchHandlerQuad");
+  }
+
+  // --- Transform & Display Fluent API ---
+  setName(name: string): GameObject { this.name = name; return this; }
+  setActive(v: bool): GameObject { this.active = v; return this; }
+  setVisible(v: bool): GameObject { this.visible = v; return this; }
+  setX(x: float64): GameObject { this.x = x; return this; }
+  setY(y: float64): GameObject { this.y = y; return this; }
+  setPosition(x: float64, y: float64): GameObject { this.x = x; this.y = y; return this; }
+  setOrigin(ox: float64, oy: float64): GameObject { this.originX = ox; this.originY = oy; return this; }
+  setSize(w: float64, h: float64): GameObject { this.width = w; this.height = h; return this; }
+
+  setScale(sx: float64, sy: float64): GameObject {
+    this.scaleX = sx;
+    this.scaleY = sy;
+    return this;
+  }
+
+  setScaleUniform(s: float64): GameObject {
+    this.scaleX = s;
+    this.scaleY = s;
+    return this;
+  }
+
+  setDisplaySize(w: float64, h: float64): GameObject {
+    if (this.width > 0.0) { this.scaleX = w / this.width; }
+    if (this.height > 0.0) { this.scaleY = h / this.height; }
+    return this;
+  }
+
+  setRotation(rad: float64): GameObject { this.rotation = rad; return this; }
+  setAngle(deg: float64): GameObject { this.rotation = deg * 0.017453292519943295; return this; }
+  angleDeg(): float64 { return this.rotation * 57.29577951308232; }
+  setAlpha(a: float64): GameObject { this.alpha = clamp01(a); return this; }
+  setDepth(d: float64): GameObject { this.depth = d; return this; }
+  setScrollFactor(sx: float64, sy: float64): GameObject { this.scrollFactorX = sx; this.scrollFactorY = sy; return this; }
+  setFlip(fx: bool, fy: bool): GameObject { this.flipX = fx; this.flipY = fy; return this; }
+  setFlipX(fx: bool): GameObject { this.flipX = fx; return this; }
+  setFlipY(fy: bool): GameObject { this.flipY = fy; return this; }
+  setBlendMode(mode: int): GameObject { this.blendMode = mode; return this; }
+
+  // --- Phaser 4 Tint ---
+  setTint(hex: int): GameObject {
+    this.hasTint = true;
+    this.tintColor = colorFromHex(hex);
+    return this;
+  }
+
+  setTintMode(mode: int): GameObject {
+    this.tintMode = mode;
+    return this;
+  }
+
+  clearTint(): GameObject {
+    this.hasTint = false;
+    this.tintColor = new Color(1.0, 1.0, 1.0, 1.0);
+    return this;
+  }
+
+  // --- Phaser 4 Lighting & Unified Filters ---
+  setLighting(enabled: bool): GameObject {
+    this.lightingEnabled = enabled;
+    return this;
+  }
+
+  enableFilters(): GameObject {
+    this.filtersEnabled = true;
+    return this;
+  }
+
+  setRenderNode(role: string, nodeName: string): GameObject {
+    this.customRenderNodes.set(role, nodeName);
+    return this;
+  }
+
+  // --- Shapes ---
+  setFillStyle(hex: int, alpha: float64): GameObject {
+    this.fillColor = colorFromHexA(hex, alpha);
+    this.hasFill = alpha > 0.0;
+    return this;
+  }
+
+  setStrokeStyle(width: float64, hex: int, alpha: float64): GameObject {
+    this.strokeWidth = width;
+    this.strokeColor = colorFromHexA(hex, alpha);
+    return this;
+  }
+
+  setRounded(radius: float64): GameObject {
+    this.cornerRadius = radius > 0.0 ? radius : 0.0;
+    return this;
+  }
+
+  // --- Text ---
+  setText(txt: string): GameObject {
+    this.textContent = txt;
+    this.width = (txt.length * 1.0) * 6.0 * this.fontScale + this.textPadding * 2.0;
+    this.height = 7.0 * this.fontScale + this.textPadding * 2.0;
+    return this;
+  }
+
+  setFontSize(px: float64): GameObject {
+    this.fontScale = px / 7.0;
+    this.setText(this.textContent);
+    return this;
+  }
+
+  setColor(hex: int): GameObject {
+    this.textColor = colorFromHex(hex);
+    return this;
+  }
+
+  setBackgroundColor(hex: int, alpha: float64): GameObject {
+    this.textBgColor = colorFromHexA(hex, alpha);
+    return this;
+  }
+
+  setPadding(px: float64): GameObject {
+    this.textPadding = px > 0.0 ? px : 0.0;
+    this.setText(this.textContent);
+    return this;
+  }
+
+  // --- Texture & Animation ---
+  setTexture(key: string, frame: string): GameObject {
+    this.textureKey = key;
+    this.frameName = frame.length > 0 ? frame : "__BASE";
+    return this;
+  }
+
+  setFrame(frame: string): GameObject {
+    this.frameName = frame.length > 0 ? frame : "__BASE";
+    return this;
+  }
+
+  play(animKey: string, ignoreIfPlaying: bool, mgr: AnimationManager): GameObject {
+    const existing = this.anims;
+    const activeSt = existing !== null ? existing : new AnimationState();
+    if (existing === null) {
+      this.anims = activeSt;
+    }
+    const fr = activeSt.play(animKey, ignoreIfPlaying, mgr);
+    if (fr !== null) {
+      if (fr.textureKey.length > 0) { this.textureKey = fr.textureKey; }
+      if (fr.frameName.length > 0) { this.frameName = fr.frameName; }
+    }
+    return this;
+  }
+
+  // --- Container / Layer ---
+  add(child: GameObject): GameObject {
+    this.children.push(child);
+    return this;
+  }
+
+  remove(child: GameObject): GameObject {
+    const kept: GameObject[] = [];
+    for (let i = 0; i < this.children.length; i++) {
+      if (this.children[i] !== child) {
+        kept.push(this.children[i]);
+      }
+    }
+    this.children = kept;
+    return this;
+  }
+
+  // --- Input & Events ---
+  setInteractive(): GameObject { this.interactive = true; return this; }
+  disableInteractive(): GameObject { this.interactive = false; return this; }
+  on(event: string, fn: (arg: string) => void): GameObject { this.events.on(event, fn); return this; }
+  emit(event: string, arg: string): bool { return this.events.emit(event, arg); }
+
+  displayWidth(): float64 { return Math.abs(this.width * this.scaleX); }
+  displayHeight(): float64 { return Math.abs(this.height * this.scaleY); }
+
+  getTopLeftX(): float64 { return this.x - this.width * this.scaleX * this.originX; }
+  getTopLeftY(): float64 { return this.y - this.height * this.scaleY * this.originY; }
+
+  hitContains(px: float64, py: float64): bool {
+    const lx = this.getTopLeftX();
+    const ly = this.getTopLeftY();
+    const dw = this.displayWidth();
+    const dh = this.displayHeight();
+    return px >= lx && px <= lx + dw && py >= ly && py <= ly + dh;
+  }
+
+  destroy(): void {
+    this.active = false;
+    this.visible = false;
+    const tg = this.tilemapGpu;
+    if (tg !== null) {
+      tg.dispose();
+    }
+    const sd = this.shaderData;
+    if (sd !== null) {
+      sd.dispose();
+    }
+    this.events.emit("destroy", this.name);
+    this.events.removeAllListeners();
+  }
+}
+
+export class Group {
+  children: GameObject[] = [];
+
+  add(obj: GameObject): GameObject {
+    this.children.push(obj);
+    return obj;
+  }
+
+  remove(obj: GameObject): void {
+    const kept: GameObject[] = [];
+    for (let i = 0; i < this.children.length; i++) {
+      if (this.children[i] !== obj) {
+        kept.push(this.children[i]);
+      }
+    }
+    this.children = kept;
+  }
+
+  getChildren(): GameObject[] {
+    return this.children;
+  }
+
+  countActive(): int {
+    let c = 0;
+    for (let i = 0; i < this.children.length; i++) {
+      if (this.children[i].active) { c += 1; }
+    }
+    return c;
+  }
+
+  length(): int {
+    return this.children.length;
+  }
+
+  clear(destroyChildren: bool): void {
+    if (destroyChildren) {
+      for (let i = 0; i < this.children.length; i++) {
+        this.children[i].destroy();
+      }
+    }
+    this.children = [];
+  }
+
+  forEach(fn: (obj: GameObject, idx: int) => void): void {
+    for (let i = 0; i < this.children.length; i++) {
+      fn(this.children[i], i);
+    }
+  }
+}
+
+// =========================================================================
+// GameObjectFactory (scene.add)
+// =========================================================================
+export class GameObjectFactory {
+  displayList: GameObject[] = [];
+  textures: TextureManager;
+
+  constructor(textures: TextureManager) {
+    this.textures = textures;
+  }
+
+  existing(obj: GameObject): GameObject {
+    this.displayList.push(obj);
+    return obj;
+  }
+
+  image(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+    const tex = this.textures.get(textureKey);
+    const fr = tex.get(frame.length > 0 ? frame : "__BASE");
+    const obj = new GameObject("Image", x, y);
+    obj.textureKey = textureKey;
+    obj.frameName = frame.length > 0 ? frame : "__BASE";
+    obj.width = fr.width * 1.0;
+    obj.height = fr.height * 1.0;
+    return this.existing(obj);
+  }
+
+  sprite(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+    const obj = this.image(x, y, textureKey, frame);
+    obj.type = "Sprite";
+    obj.anims = new AnimationState();
+    return obj;
+  }
+
+  text(x: float64, y: float64, content: string, fontSizePx: float64, hexColor: int): GameObject {
+    const obj = new GameObject("Text", x, y);
+    obj.setOrigin(0.0, 0.0);
+    obj.textColor = colorFromHex(hexColor);
+    obj.fontScale = fontSizePx > 0.0 ? (fontSizePx / 7.0) : 1.5;
+    obj.setText(content);
+    return this.existing(obj);
+  }
+
+  tileSprite(x: float64, y: float64, w: float64, h: float64, textureKey: string, frame: string): GameObject {
+    const obj = new GameObject("TileSprite", x, y);
+    obj.textureKey = textureKey;
+    obj.frameName = frame.length > 0 ? frame : "__BASE";
+    obj.width = w;
+    obj.height = h;
+    obj.tileSprite = new TileSpriteData();
+    return this.existing(obj);
+  }
+
+  nineSlice(x: float64, y: float64, textureKey: string, w: float64, h: float64, leftW: float64, rightW: float64, topH: float64, bottomH: float64): GameObject {
+    const obj = new GameObject("NineSlice", x, y);
+    obj.textureKey = textureKey;
+    obj.width = w;
+    obj.height = h;
+    const ns = new NineSliceData();
+    ns.leftWidth = leftW;
+    ns.rightWidth = rightW;
+    ns.topHeight = topH;
+    ns.bottomHeight = bottomH;
+    obj.nineSlice = ns;
+    return this.existing(obj);
+  }
+
+  rectangle(x: float64, y: float64, w: float64, h: float64, hexFill: int, alpha: float64): GameObject {
+    const obj = new GameObject("Rectangle", x, y);
+    obj.width = w;
+    obj.height = h;
+    obj.setFillStyle(hexFill, alpha);
+    return this.existing(obj);
+  }
+
+  circle(x: float64, y: float64, radius: float64, hexFill: int, alpha: float64): GameObject {
+    const obj = new GameObject("Circle", x, y);
+    obj.width = radius * 2.0;
+    obj.height = radius * 2.0;
+    obj.setFillStyle(hexFill, alpha);
+    return this.existing(obj);
+  }
+
+  line(x1: float64, y1: float64, x2: float64, y2: float64, width: float64, hexColor: int): GameObject {
+    const obj = new GameObject("Line", x1, y1);
+    obj.lineEndX = x2;
+    obj.lineEndY = y2;
+    obj.strokeWidth = width > 0.0 ? width : 1.0;
+    obj.strokeColor = colorFromHex(hexColor);
+    obj.setOrigin(0.0, 0.0);
+    return this.existing(obj);
+  }
+
+  star(x: float64, y: float64, points: int, outerRadius: float64, hexFill: int): GameObject {
+    const key = `__star_${points}_${floorInt(outerRadius)}_${hexFill}`;
+    if (!this.textures.exists(key)) {
+      this.textures.createStarTexture(key, floorInt(outerRadius * 2.0), points, colorFromHex(hexFill));
+    }
+    const obj = this.image(x, y, key, "__BASE");
+    obj.type = "Star";
+    return obj;
+  }
+
+  polygon(x: float64, y: float64, points: Vector2[], hexFill: int, alpha: float64): GameObject {
+    const obj = new GameObject("Polygon", x, y);
+    obj.polygonPoints = points;
+    obj.setFillStyle(hexFill, alpha);
+    return this.existing(obj);
+  }
+
+  graphics(): GameObject {
+    const obj = new GameObject("Graphics", 0.0, 0.0);
+    obj.setOrigin(0.0, 0.0);
+    obj.graphics = new GraphicsData();
+    return this.existing(obj);
+  }
+
+  container(x: float64, y: float64): GameObject {
+    const obj = new GameObject("Container", x, y);
+    obj.setOrigin(0.0, 0.0);
+    return this.existing(obj);
+  }
+
+  layer(): GameObject {
+    const obj = new GameObject("Layer", 0.0, 0.0);
+    obj.setOrigin(0.0, 0.0);
+    return this.existing(obj);
+  }
+
+  particles(x: float64, y: float64, hexTint: int): GameObject {
+    const obj = new GameObject("Particles", x, y);
+    const pd = new ParticleData();
+    pd.tint = colorFromHex(hexTint);
+    obj.particles = pd;
+    return this.existing(obj);
+  }
+
+  renderTexture(x: float64, y: float64, w: int, h: int, key: string): GameObject {
+    const t = this.textures.createCanvas(key, w, h);
+    const obj = new GameObject("RenderTexture", x, y);
+    obj.textureKey = key;
+    obj.renderTexKey = key;
+    obj.width = t.width * 1.0;
+    obj.height = t.height * 1.0;
+    return this.existing(obj);
+  }
+
+  // --- Phaser 4 New Game Objects ---
+  gradient(x: float64, y: float64, w: float64, h: float64, shape: int): GameObject {
+    const obj = new GameObject("Gradient", x, y);
+    obj.width = w;
+    obj.height = h;
+    const gd = new GradientData();
+    gd.shape = shape;
+    obj.gradient = gd;
+    obj.defaultRenderNodes.set("Submitter", "SubmitterGradient");
+    return this.existing(obj);
+  }
+
+  noise(x: float64, y: float64, w: float64, h: float64, mode: int): GameObject {
+    const obj = new GameObject("Noise", x, y);
+    obj.width = w;
+    obj.height = h;
+    const nd = new NoiseData();
+    nd.mode = mode;
+    obj.noise = nd;
+    obj.defaultRenderNodes.set("Submitter", "SubmitterNoise");
+    return this.existing(obj);
+  }
+
+  spriteGPULayer(textureKey: string): GameObject {
+    const obj = new GameObject("SpriteGPULayer", 0.0, 0.0);
+    obj.setOrigin(0.0, 0.0);
+    obj.textureKey = textureKey;
+    obj.gpuSprites = new GpuSpriteLayerData();
+    obj.defaultRenderNodes.set("Submitter", "SubmitterSpriteGPULayer");
+    return this.existing(obj);
+  }
+
+  tilemapGPULayer(data: TilemapGpuData, x: float64, y: float64): GameObject {
+    const obj = new GameObject("TilemapGPULayer", x, y);
+    obj.setOrigin(0.0, 0.0);
+    obj.width = (data.mapWidth * data.tileWidth) * 1.0;
+    obj.height = (data.mapHeight * data.tileHeight) * 1.0;
+    obj.textureKey = data.tilesetKey;
+    obj.tilemapGpu = data;
+    obj.defaultRenderNodes.set("Submitter", "SubmitterTilemapGPULayer");
+    return this.existing(obj);
+  }
+
+  shader(x: float64, y: float64, w: float64, h: float64, wgslBody: string): GameObject {
+    const obj = new GameObject("Shader", x, y);
+    obj.width = w;
+    obj.height = h;
+    obj.shaderData = new ShaderQuadData(wgslBody);
+    return this.existing(obj);
+  }
+
+  captureFrame(x: float64, y: float64, w: int, h: int, key: string): GameObject {
+    const t = this.textures.createCanvas(key, w, h);
+    const obj = new GameObject("CaptureFrame", x, y);
+    obj.textureKey = key;
+    obj.renderTexKey = key;
+    obj.width = t.width * 1.0;
+    obj.height = t.height * 1.0;
+    return this.existing(obj);
+  }
+
+  stamp(x: float64, y: float64, sourceKey: string, targetKey: string): GameObject {
+    const obj = this.image(x, y, sourceKey, "__BASE");
+    obj.type = "Stamp";
+    obj.stampTargetKey = targetKey;
+    return obj;
+  }
+
+  group(): Group {
+    return new Group();
+  }
+
+  remove(obj: GameObject): void {
+    const kept: GameObject[] = [];
+    for (let i = 0; i < this.displayList.length; i++) {
+      if (this.displayList[i] !== obj) {
+        kept.push(this.displayList[i]);
+      }
+    }
+    this.displayList = kept;
+  }
+
+  clear(): void {
+    for (let i = 0; i < this.displayList.length; i++) {
+      this.displayList[i].destroy();
+    }
+    this.displayList = [];
+  }
+}

@@ -1,0 +1,160 @@
+// eris-phaser/src/events.ers — Phaser 4 EventEmitter and typed DataManager.
+
+export class EventListener {
+  event: string = "";
+  once: bool = false;
+  removed: bool = false;
+  fn: (arg: string) => void;
+
+  constructor(event: string, fn: (arg: string) => void, once: bool) {
+    this.event = event;
+    this.fn = fn;
+    this.once = once;
+  }
+}
+
+export class EventEmitter {
+  listeners: EventListener[] = [];
+
+  on(event: string, fn: (arg: string) => void): EventEmitter {
+    this.listeners.push(new EventListener(event, fn, false));
+    return this;
+  }
+
+  once(event: string, fn: (arg: string) => void): EventEmitter {
+    this.listeners.push(new EventListener(event, fn, true));
+    return this;
+  }
+
+  off(event: string): EventEmitter {
+    const next: EventListener[] = [];
+    for (let i = 0; i < this.listeners.length; i++) {
+      if (this.listeners[i].event !== event) {
+        next.push(this.listeners[i]);
+      }
+    }
+    this.listeners = next;
+    return this;
+  }
+
+  emit(event: string, arg: string): bool {
+    let called = false;
+    const snap: EventListener[] = [];
+    for (let i = 0; i < this.listeners.length; i++) {
+      const l = this.listeners[i];
+      if (!l.removed && l.event === event) {
+        snap.push(l);
+      }
+    }
+    for (let i = 0; i < snap.length; i++) {
+      const l = snap[i];
+      if (l.once) { l.removed = true; }
+      l.fn(arg);
+      called = true;
+    }
+    if (called) {
+      const kept: EventListener[] = [];
+      for (let i = 0; i < this.listeners.length; i++) {
+        if (!this.listeners[i].removed) {
+          kept.push(this.listeners[i]);
+        }
+      }
+      this.listeners = kept;
+    }
+    return called;
+  }
+
+  listenerCount(event: string): int {
+    let count = 0;
+    for (let i = 0; i < this.listeners.length; i++) {
+      if (!this.listeners[i].removed && this.listeners[i].event === event) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  removeAllListeners(): EventEmitter {
+    this.listeners = [];
+    return this;
+  }
+}
+
+export class DataManager {
+  ints: Map<string, int> = new Map<string, int>();
+  floats: Map<string, float64> = new Map<string, float64>();
+  strings: Map<string, string> = new Map<string, string>();
+  bools: Map<string, bool> = new Map<string, bool>();
+  events: EventEmitter = new EventEmitter();
+
+  setInt(key: string, value: int): DataManager {
+    const had = this.ints.has(key);
+    this.ints.set(key, value);
+    this.events.emit(had ? "changedata" : "setdata", key);
+    return this;
+  }
+
+  getInt(key: string, fallback: int): int {
+    return this.ints.get(key) ?? fallback;
+  }
+
+  incInt(key: string, amount: int): int {
+    const next = (this.ints.get(key) ?? 0) + amount;
+    this.setInt(key, next);
+    return next;
+  }
+
+  setFloat(key: string, value: float64): DataManager {
+    const had = this.floats.has(key);
+    this.floats.set(key, value);
+    this.events.emit(had ? "changedata" : "setdata", key);
+    return this;
+  }
+
+  getFloat(key: string, fallback: float64): float64 {
+    return this.floats.get(key) ?? fallback;
+  }
+
+  setString(key: string, value: string): DataManager {
+    const had = this.strings.has(key);
+    this.strings.set(key, value);
+    this.events.emit(had ? "changedata" : "setdata", key);
+    return this;
+  }
+
+  getString(key: string, fallback: string): string {
+    return this.strings.get(key) ?? fallback;
+  }
+
+  setBool(key: string, value: bool): DataManager {
+    const had = this.bools.has(key);
+    this.bools.set(key, value);
+    this.events.emit(had ? "changedata" : "setdata", key);
+    return this;
+  }
+
+  getBool(key: string, fallback: bool): bool {
+    return this.bools.get(key) ?? fallback;
+  }
+
+  has(key: string): bool {
+    return this.ints.has(key) || this.floats.has(key) || this.strings.has(key) || this.bools.has(key);
+  }
+
+  remove(key: string): DataManager {
+    this.ints.delete(key);
+    this.floats.delete(key);
+    this.strings.delete(key);
+    this.bools.delete(key);
+    this.events.emit("removedata", key);
+    return this;
+  }
+
+  reset(): DataManager {
+    this.ints = new Map<string, int>();
+    this.floats = new Map<string, float64>();
+    this.strings = new Map<string, string>();
+    this.bools = new Map<string, bool>();
+    return this;
+  }
+}

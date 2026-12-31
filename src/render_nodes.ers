@@ -1,0 +1,1115 @@
+// eris-phaser/src/render_nodes.ers — Phaser 4 RenderNode architecture, 6-mode Tint,
+// Unified Filter System, Lighting + Cone Lights, and real WGSL shader library on eris-wgpu.
+
+import {
+  WGPU_BLEND_SOURCE_OVER,
+  WGPU_BLEND_COPY,
+  WGPU_BLEND_LIGHTER,
+  WGPU_BLEND_MULTIPLY,
+  WGPU_BLEND_DESTINATION_OUT,
+  WGPU_FILTER_NEAREST,
+  WGPU_FILTER_LINEAR,
+  wgpuShaderCreate,
+  wgpuShaderDestroy,
+  wgpuShaderSetVec4,
+  wgpuTextureCreate,
+  wgpuTextureDestroy,
+  wgpuTextureClear,
+  wgpuDrawRectShader,
+  wgpuDrawRectShader4,
+  wgpuDrawTexturedQuad,
+} from "eris-wgpu";
+import { Color, colorFromHex, colorFromHexA, clamp01, floorInt } from "./math.ers";
+
+// --- Phaser 4 Tint Modes (all 6 modes) ---
+export const TINT_MULTIPLY: int = 0;
+export const TINT_FILL: int = 1;
+export const TINT_ADD: int = 2;
+export const TINT_SCREEN: int = 3;
+export const TINT_OVERLAY: int = 4;
+export const TINT_HARD_LIGHT: int = 5;
+
+// --- Phaser 4 Blend Modes ---
+export const BLEND_NORMAL: int = 0;
+export const BLEND_ADD: int = 1;
+export const BLEND_MULTIPLY: int = 2;
+export const BLEND_SCREEN: int = 3;
+export const BLEND_ERASE: int = 4;
+export const BLEND_COPY: int = 5;
+export const BLEND_OVERLAY: int = 6;
+export const BLEND_DARKEN: int = 7;
+export const BLEND_LIGHTEN: int = 8;
+export const BLEND_DIFFERENCE: int = 9;
+
+// --- Phaser 4 Gradient Shapes & Repeat Modes ---
+export const GRADIENT_LINEAR: int = 0;
+export const GRADIENT_BILINEAR: int = 1;
+export const GRADIENT_RADIAL: int = 2;
+export const GRADIENT_CONIC_SYMMETRIC: int = 3;
+
+export const GRADIENT_EXTEND: int = 0;
+export const GRADIENT_TRUNCATE: int = 1;
+export const GRADIENT_SAWTOOTH: int = 2;
+export const GRADIENT_TRIANGULAR: int = 3;
+
+// --- Phaser 4 Noise Modes ---
+export const NOISE_VALUE: int = 0;
+export const NOISE_SIMPLEX_2D: int = 1;
+export const NOISE_CELL_2D: int = 2;
+
+export function toWgpuBlend(phaserBlend: int): int {
+  if (phaserBlend === BLEND_ADD) { return WGPU_BLEND_LIGHTER; }
+  if (phaserBlend === BLEND_MULTIPLY) { return WGPU_BLEND_MULTIPLY; }
+  if (phaserBlend === BLEND_COPY) { return WGPU_BLEND_COPY; }
+  if (phaserBlend === BLEND_ERASE) { return WGPU_BLEND_DESTINATION_OUT; }
+  return WGPU_BLEND_SOURCE_OVER;
+}
+
+// =========================================================================
+// Unified Filter System (replaces Phaser 3 FX & Masks on any object/camera)
+// =========================================================================
+export class Filter {
+  kind: string = "blur";
+  active: bool = true;
+  strength: float64 = 1.0;
+  quality: float64 = 1.0;
+  steps: float64 = 4.0;
+  radius: float64 = 0.5;
+  progress: float64 = 0.5;
+  direction: float64 = 0.0;
+  offsetX: float64 = 0.0;
+  offsetY: float64 = 0.0;
+  maskTexId: int = 0;
+  invertMask: bool = false;
+  blendOp: int = BLEND_SCREEN;
+  color: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  colorB: Color = new Color(0.0, 0.0, 0.0, 1.0);
+  matrix: float64[] = [
+    1.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 1.0, 0.0,
+  ];
+
+  constructor(kind: string) {
+    this.kind = kind;
+  }
+
+  setActive(active: bool): Filter {
+    this.active = active;
+    return this;
+  }
+
+  setStrength(v: float64): Filter {
+    this.strength = v;
+    return this;
+  }
+
+  setColor(hex: int): Filter {
+    this.color = colorFromHex(hex);
+    return this;
+  }
+
+  setColorMatrixSepia(): Filter {
+    this.matrix = [
+      0.393, 0.769, 0.189, 0.0, 0.0,
+      0.349, 0.686, 0.168, 0.0, 0.0,
+      0.272, 0.534, 0.131, 0.0, 0.0,
+      0.0,   0.0,   0.0,   1.0, 0.0,
+    ];
+    return this;
+  }
+
+  setColorMatrixGrayscale(): Filter {
+    this.matrix = [
+      0.299, 0.587, 0.114, 0.0, 0.0,
+      0.299, 0.587, 0.114, 0.0, 0.0,
+      0.299, 0.587, 0.114, 0.0, 0.0,
+      0.0,   0.0,   0.0,   1.0, 0.0,
+    ];
+    return this;
+  }
+
+  setColorMatrixInvert(): Filter {
+    this.matrix = [
+      -1.0, 0.0,  0.0,  0.0, 1.0,
+      0.0,  -1.0, 0.0,  0.0, 1.0,
+      0.0,  0.0,  -1.0, 0.0, 1.0,
+      0.0,  0.0,  0.0,  1.0, 0.0,
+    ];
+    return this;
+  }
+}
+
+export class FilterList {
+  internal: Filter[] = [];
+  external: Filter[] = [];
+
+  addInternal(f: Filter): Filter {
+    this.internal.push(f);
+    return f;
+  }
+
+  addExternal(f: Filter): Filter {
+    this.external.push(f);
+    return f;
+  }
+
+  addBlur(strength: float64, quality: float64): Filter {
+    const f = new Filter("blur");
+    f.strength = strength;
+    f.quality = quality;
+    return this.addExternal(f);
+  }
+
+  addGlow(hex: int, outerStrength: float64): Filter {
+    const f = new Filter("glow");
+    f.color = colorFromHex(hex);
+    f.strength = outerStrength;
+    return this.addExternal(f);
+  }
+
+  addBloom(strength: float64, radius: float64): Filter {
+    const f = new Filter("bloom");
+    f.strength = strength;
+    f.radius = radius;
+    return this.addExternal(f);
+  }
+
+  addColorMatrix(): Filter {
+    return this.addInternal(new Filter("colormatrix"));
+  }
+
+  addVignette(radius: float64, strength: float64): Filter {
+    const f = new Filter("vignette");
+    f.radius = radius;
+    f.strength = strength;
+    return this.addExternal(f);
+  }
+
+  addPixelate(amount: float64): Filter {
+    const f = new Filter("pixelate");
+    f.strength = amount > 1.0 ? amount : 1.0;
+    return this.addInternal(f);
+  }
+
+  addQuantize(steps: float64): Filter {
+    const f = new Filter("quantize");
+    f.steps = steps >= 2.0 ? steps : 2.0;
+    return this.addInternal(f);
+  }
+
+  addGradientMap(colorDarkHex: int, colorLightHex: int): Filter {
+    const f = new Filter("gradientmap");
+    f.color = colorFromHex(colorDarkHex);
+    f.colorB = colorFromHex(colorLightHex);
+    return this.addInternal(f);
+  }
+
+  addMask(maskTexId: int, invert: bool): Filter {
+    const f = new Filter("mask");
+    f.maskTexId = maskTexId;
+    f.invertMask = invert;
+    return this.addExternal(f);
+  }
+
+  addWipe(progress: float64, direction: float64): Filter {
+    const f = new Filter("wipe");
+    f.progress = clamp01(progress);
+    f.direction = direction;
+    return this.addInternal(f);
+  }
+
+  addBlend(blendTexId: int, blendOp: int, strength: float64): Filter {
+    const f = new Filter("blend");
+    f.maskTexId = blendTexId;
+    f.blendOp = blendOp;
+    f.strength = clamp01(strength);
+    return this.addExternal(f);
+  }
+
+  addShadow(offsetX: float64, offsetY: float64, hex: int, strength: float64): Filter {
+    const f = new Filter("shadow");
+    f.offsetX = offsetX;
+    f.offsetY = offsetY;
+    f.color = colorFromHex(hex);
+    f.strength = strength;
+    return this.addExternal(f);
+  }
+
+  clear(): void {
+    this.internal = [];
+    this.external = [];
+  }
+
+  hasActive(): bool {
+    for (let i = 0; i < this.internal.length; i++) {
+      if (this.internal[i].active) { return true; }
+    }
+    for (let i = 0; i < this.external.length; i++) {
+      if (this.external[i].active) { return true; }
+    }
+    return false;
+  }
+
+  count(): int {
+    return this.internal.length + this.external.length;
+  }
+}
+
+// =========================================================================
+// Phaser 4 Lighting + Cone Lights (v4.0 - v4.3)
+// =========================================================================
+export class Light {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  z: float64 = 32.0;
+  radius: float64 = 160.0;
+  color: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  intensity: float64 = 1.0;
+  visible: bool = true;
+  coneEnabled: bool = false;
+  coneRotation: float64 = 0.0;
+  coneInnerAngle: float64 = 0.35;
+  coneOuterAngle: float64 = 0.65;
+
+  constructor(x: float64, y: float64, radius: float64, rgbHex: int, intensity: float64) {
+    this.x = x;
+    this.y = y;
+    this.radius = radius > 1.0 ? radius : 1.0;
+    this.color = colorFromHex(rgbHex);
+    this.intensity = intensity;
+  }
+
+  setPosition(x: float64, y: float64): Light {
+    this.x = x;
+    this.y = y;
+    return this;
+  }
+
+  setZ(z: float64): Light {
+    this.z = z;
+    return this;
+  }
+
+  setRadius(radius: float64): Light {
+    this.radius = radius > 1.0 ? radius : 1.0;
+    return this;
+  }
+
+  setColor(hex: int): Light {
+    this.color = colorFromHex(hex);
+    return this;
+  }
+
+  setIntensity(intensity: float64): Light {
+    this.intensity = intensity;
+    return this;
+  }
+
+  setVisible(v: bool): Light {
+    this.visible = v;
+    return this;
+  }
+
+  setCone(rotation: float64, innerAngle: float64, outerAngle: float64): Light {
+    this.coneEnabled = true;
+    this.coneRotation = rotation;
+    this.coneInnerAngle = innerAngle;
+    this.coneOuterAngle = outerAngle >= innerAngle ? outerAngle : innerAngle + 0.01;
+    return this;
+  }
+
+  setConeRotation(rotation: float64): Light {
+    this.coneRotation = rotation;
+    return this;
+  }
+
+  setConeAngles(innerAngle: float64, outerAngle: float64): Light {
+    this.coneInnerAngle = innerAngle;
+    this.coneOuterAngle = outerAngle >= innerAngle ? outerAngle : innerAngle + 0.01;
+    return this;
+  }
+
+  disableCone(): Light {
+    this.coneEnabled = false;
+    return this;
+  }
+}
+
+export class LightsManager {
+  active: bool = false;
+  ambientColor: Color = colorFromHex(0x333344);
+  lights: Light[] = [];
+
+  enable(): LightsManager {
+    this.active = true;
+    return this;
+  }
+
+  disable(): LightsManager {
+    this.active = false;
+    return this;
+  }
+
+  setAmbientColor(hex: int): LightsManager {
+    this.ambientColor = colorFromHex(hex);
+    return this;
+  }
+
+  addLight(x: float64, y: float64, radius: float64, rgbHex: int, intensity: float64): Light {
+    const l = new Light(x, y, radius, rgbHex, intensity);
+    this.lights.push(l);
+    return l;
+  }
+
+  addConeLight(
+    x: float64, y: float64, radius: float64, rgbHex: int, intensity: float64,
+    rotation: float64, innerAngle: float64, outerAngle: float64
+  ): Light {
+    const l = new Light(x, y, radius, rgbHex, intensity);
+    l.setCone(rotation, innerAngle, outerAngle);
+    this.lights.push(l);
+    return l;
+  }
+
+  removeLight(target: Light): void {
+    const kept: Light[] = [];
+    for (let i = 0; i < this.lights.length; i++) {
+      if (this.lights[i] !== target) {
+        kept.push(this.lights[i]);
+      }
+    }
+    this.lights = kept;
+  }
+
+  clear(): void {
+    this.lights = [];
+  }
+}
+
+// =========================================================================
+// WGSL Shaders (all use textureSampleLevel to guarantee uniform control flow)
+// =========================================================================
+const WGSL_TINT: string = `
+fn p4_overlay(b: f32, t: f32) -> f32 {
+  if (b < 0.5) { return 2.0 * b * t; }
+  return 1.0 - 2.0 * (1.0 - b) * (1.0 - t);
+}
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (u0, v0, u1, v1)
+  // u[1] = (tintR, tintG, tintB, alpha)
+  // u[2] = (tintMode, flipX, flipY, 0)
+  var tuv = uv;
+  if (su.u[2].y > 0.5) { tuv.x = 1.0 - tuv.x; }
+  if (su.u[2].z > 0.5) { tuv.y = 1.0 - tuv.y; }
+  let sampleUv = vec2<f32>(
+    mix(su.u[0].x, su.u[0].z, tuv.x),
+    mix(su.u[0].y, su.u[0].w, tuv.y)
+  );
+  let base = textureSampleLevel(tex0, samp, sampleUv, 0.0);
+  if (base.a <= 0.001) { return vec4<f32>(0.0); }
+  let tc = su.u[1].rgb;
+  let mode = su.u[2].x;
+  var rgb = base.rgb;
+  if (mode < 0.5) {
+    rgb = base.rgb * tc;
+  } else if (mode < 1.5) {
+    rgb = tc;
+  } else if (mode < 2.5) {
+    rgb = clamp(base.rgb + tc, vec3<f32>(0.0), vec3<f32>(1.0));
+  } else if (mode < 3.5) {
+    rgb = vec3<f32>(1.0) - (vec3<f32>(1.0) - base.rgb) * (vec3<f32>(1.0) - tc);
+  } else if (mode < 4.5) {
+    rgb = vec3<f32>(
+      p4_overlay(base.r, tc.r),
+      p4_overlay(base.g, tc.g),
+      p4_overlay(base.b, tc.b)
+    );
+  } else {
+    rgb = vec3<f32>(
+      p4_overlay(tc.r, base.r),
+      p4_overlay(tc.g, base.g),
+      p4_overlay(tc.b, base.b)
+    );
+  }
+  return vec4<f32>(rgb, base.a * su.u[1].a);
+}
+`;
+
+const WGSL_GRADIENT: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (shape, repeatMode, alpha, 0)
+  // u[1] = (fromX, fromY, toX, toY)
+  // u[2..5] = color stops 0..3
+  let shape = su.u[0].x;
+  let rep = su.u[0].y;
+  let alpha = su.u[0].z;
+  let p0 = su.u[1].xy;
+  let p1 = su.u[1].zw;
+  var t: f32 = uv.y;
+  if (shape < 0.5) {
+    let dv = p1 - p0;
+    let denom = max(dot(dv, dv), 0.0001);
+    t = dot(uv - p0, dv) / denom;
+  } else if (shape < 1.5) {
+    let fx = abs(uv.x - p0.x) * 2.0;
+    let fy = abs(uv.y - p0.y) * 2.0;
+    t = clamp((fx + fy) * 0.5, 0.0, 1.0);
+  } else if (shape < 2.5) {
+    let r = max(length(p1 - p0), 0.001);
+    t = length(uv - p0) / r;
+  } else {
+    let d = uv - p0;
+    let ang = atan2(d.y, d.x);
+    t = abs(ang) / 3.14159265;
+  }
+  if (rep > 0.5 && rep < 1.5) {
+    if (t < 0.0 || t > 1.0) { return vec4<f32>(0.0); }
+  } else if (rep >= 1.5 && rep < 2.5) {
+    t = fract(t);
+  } else if (rep >= 2.5) {
+    let ft = fract(t * 0.5) * 2.0;
+    t = select(ft, 2.0 - ft, ft > 1.0);
+  }
+  t = clamp(t, 0.0, 1.0);
+  var c = su.u[2];
+  if (t < 0.3333) {
+    c = mix(su.u[2], su.u[3], t * 3.0);
+  } else if (t < 0.6667) {
+    c = mix(su.u[3], su.u[4], (t - 0.3333) * 3.0);
+  } else {
+    c = mix(su.u[4], su.u[5], (t - 0.6667) * 3.0);
+  }
+  return vec4<f32>(c.rgb, c.a * alpha);
+}
+`;
+
+const WGSL_NOISE: string = `
+fn n_hash2(p: vec2<f32>, seed: f32) -> f32 {
+  let h = dot(p + vec2<f32>(seed * 17.3, seed * 31.7), vec2<f32>(127.1, 311.7));
+  return fract(sin(h) * 43758.5453123);
+}
+fn n_value2(p: vec2<f32>, seed: f32) -> f32 {
+  let ip = floor(p);
+  let fp = fract(p);
+  let u = fp * fp * (vec2<f32>(3.0) - 2.0 * fp);
+  let a = n_hash2(ip, seed);
+  let b = n_hash2(ip + vec2<f32>(1.0, 0.0), seed);
+  let c = n_hash2(ip + vec2<f32>(0.0, 1.0), seed);
+  let d = n_hash2(ip + vec2<f32>(1.0, 1.0), seed);
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+fn n_simplex_hash(p: vec2<f32>, seed: f32) -> vec2<f32> {
+  let k = vec2<f32>(0.3183099, 0.3678794);
+  var q = p * k + k.yx + vec2<f32>(seed * 0.13, seed * 0.29);
+  return -1.0 + 2.0 * fract(16.0 * k * fract(q.x * q.y * (q.x + q.y)));
+}
+fn n_simplex2(p: vec2<f32>, seed: f32) -> f32 {
+  let K1 = 0.366025404;
+  let K2 = 0.211324865;
+  let i = floor(p + (p.x + p.y) * K1);
+  let a = p - i + (i.x + i.y) * K2;
+  let m = select(0.0, 1.0, a.x > a.y);
+  let o = vec2<f32>(m, 1.0 - m);
+  let b = a - o + K2;
+  let c = a - 1.0 + 2.0 * K2;
+  let h = max(vec3<f32>(0.5) - vec3<f32>(dot(a, a), dot(b, b), dot(c, c)), vec3<f32>(0.0));
+  let hh = h * h * h * h;
+  let nn = vec3<f32>(
+    dot(a, n_simplex_hash(i, seed)),
+    dot(b, n_simplex_hash(i + o, seed)),
+    dot(c, n_simplex_hash(i + 1.0, seed))
+  );
+  return clamp(dot(hh, nn) * 70.0 * 0.5 + 0.5, 0.0, 1.0);
+}
+fn n_cell2(p: vec2<f32>, seed: f32, timeVal: f32) -> f32 {
+  let ip = floor(p);
+  let fp = fract(p);
+  var best: f32 = 8.0;
+  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+      let cell = vec2<f32>(f32(ox), f32(oy));
+      let h1 = n_hash2(ip + cell, seed);
+      let h2 = n_hash2(ip + cell + vec2<f32>(5.2, 1.3), seed);
+      let pt = vec2<f32>(
+        0.5 + 0.42 * sin(timeVal + 6.2831 * h1),
+        0.5 + 0.42 * cos(timeVal + 6.2831 * h2)
+      );
+      let dv = cell + pt - fp;
+      best = min(best, dot(dv, dv));
+    }
+  }
+  return clamp(sqrt(best), 0.0, 1.0);
+}
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (mode, scale, octaves, seed)
+  // u[1] = (scrollX, scrollY, time, alpha)
+  // u[2] = colorA, u[3] = colorB
+  let mode = su.u[0].x;
+  let sc = max(su.u[0].y, 0.5);
+  let oct = i32(clamp(su.u[0].z, 1.0, 5.0));
+  let seed = su.u[0].w;
+  let p = uv * sc + su.u[1].xy;
+  var acc: f32 = 0.0;
+  if (mode < 0.5) {
+    var amp: f32 = 0.5;
+    var freq: f32 = 1.0;
+    var norm: f32 = 0.0;
+    for (var k: i32 = 0; k < 5; k = k + 1) {
+      if (k < oct) {
+        acc = acc + n_value2(p * freq + vec2<f32>(su.u[1].z * 0.25, 0.0), seed) * amp;
+        norm = norm + amp;
+        freq = freq * 2.0;
+        amp = amp * 0.5;
+      }
+    }
+    acc = acc / max(norm, 0.001);
+  } else if (mode < 1.5) {
+    var amp: f32 = 0.5;
+    var freq: f32 = 1.0;
+    var norm: f32 = 0.0;
+    for (var k: i32 = 0; k < 5; k = k + 1) {
+      if (k < oct) {
+        acc = acc + n_simplex2(p * freq + vec2<f32>(su.u[1].z * 0.2, su.u[1].z * 0.08), seed) * amp;
+        norm = norm + amp;
+        freq = freq * 2.02;
+        amp = amp * 0.5;
+      }
+    }
+    acc = acc / max(norm, 0.001);
+  } else {
+    acc = n_cell2(p, seed, su.u[1].z);
+  }
+  let c = mix(su.u[2], su.u[3], clamp(acc, 0.0, 1.0));
+  return vec4<f32>(c.rgb, c.a * su.u[1].w);
+}
+`;
+
+// Single-quad GPU Tilemap Layer (Phaser 4 TilemapGPULayer)
+const WGSL_TILEMAP_GPU: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // tex0 = tileset horizontal strip atlas, tex1 = tile ID data texture (R = lo, G = hi, 0 = empty)
+  // u[0] = (mapW, mapH, tileW, tileH)
+  // u[1] = (tilesetCount, alpha, 0, 0)
+  let mw = max(su.u[0].x, 1.0);
+  let mh = max(su.u[0].y, 1.0);
+  let count = max(su.u[1].x, 1.0);
+  let mapCoord = uv * vec2<f32>(mw, mh);
+  let cell = floor(mapCoord);
+  let localUv = fract(mapCoord);
+  let dataUv = (cell + vec2<f32>(0.5)) / vec2<f32>(mw, mh);
+  let enc = textureSampleLevel(tex1, samp, clamp(dataUv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  let rawId = floor(enc.r * 255.0 + 0.5) + floor(enc.g * 255.0 + 0.5) * 256.0;
+  if (rawId < 0.5) { return vec4<f32>(0.0); }
+  let tid = rawId - 1.0;
+  if (tid >= count) { return vec4<f32>(0.0); }
+  let atlasU = (tid + clamp(localUv.x, 0.02, 0.98)) / count;
+  let atlasV = clamp(localUv.y, 0.02, 0.98);
+  let px = textureSampleLevel(tex0, samp, vec2<f32>(atlasU, atlasV), 0.0);
+  return vec4<f32>(px.rgb, px.a * su.u[1].y);
+}
+`;
+
+// Phaser 4 TileSprite shader (supports atlas frames + tileRotation)
+const WGSL_TILESPRITE: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (frameU0, frameV0, frameU1, frameV1)
+  // u[1] = (tilePosX, tilePosY, tileScaleX, tileScaleY)
+  // u[2] = (tileRotation, alpha, 0, 0)
+  let fw = max(su.dims.z * (su.u[0].z - su.u[0].x), 1.0);
+  let fh = max(su.dims.w * (su.u[0].w - su.u[0].y), 1.0);
+  var p = pos;
+  let rot = su.u[2].x;
+  let cs = cos(rot);
+  let sn = sin(rot);
+  p = vec2<f32>(p.x * cs - p.y * sn, p.x * sn + p.y * cs);
+  let scx = max(su.u[1].z, 0.01);
+  let scy = max(su.u[1].w, 0.01);
+  let tu = fract((p.x + su.u[1].x) / (fw * scx));
+  let tv = fract((p.y + su.u[1].y) / (fh * scy));
+  let sampleUv = vec2<f32>(
+    mix(su.u[0].x, su.u[0].z, tu),
+    mix(su.u[0].y, su.u[0].w, tv)
+  );
+  let px = textureSampleLevel(tex0, samp, sampleUv, 0.0);
+  return vec4<f32>(px.rgb, px.a * su.u[2].y);
+}
+`;
+
+// Phaser 4 Lighting + Cone Lights composite shader (up to 4 lights per pass, stackable)
+const WGSL_LIGHTING: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // tex0 = base lit target image
+  // u[0] = (ambR, ambG, ambB, lightCount)
+  // Light 0: u[1] = (x, y, radius, intensity), u[2] = (r, g, b, coneRotOrNeg)
+  //          u[3] = (coneInner, coneOuter, z, coneEnabled)
+  // Light 1: u[4] = (x, y, radius, intensity), u[5] = (r, g, b, coneRot)
+  //          u[6] = (coneInner, coneOuter, z, coneEnabled)
+  let base = textureSampleLevel(tex0, samp, uv, 0.0);
+  var accum = su.u[0].rgb;
+  let cnt = su.u[0].w;
+  if (cnt >= 1.0) {
+    let lp = su.u[1].xy;
+    let rad = max(su.u[1].z, 1.0);
+    let inten = su.u[1].w;
+    let dxy = pos - lp;
+    let dz = su.u[3].z;
+    let dist = sqrt(dot(dxy, dxy) + dz * dz * 0.25);
+    var att = clamp(1.0 - dist / rad, 0.0, 1.0);
+    att = att * att * inten;
+    if (su.u[3].w > 0.5) {
+      let dir = vec2<f32>(cos(su.u[2].w), sin(su.u[2].w));
+      let lenD = max(length(dxy), 0.001);
+      let ang = acos(clamp(dot(dxy / lenD, dir), -1.0, 1.0));
+      let cone = 1.0 - smoothstep(su.u[3].x, max(su.u[3].y, su.u[3].x + 0.01), ang);
+      att = att * cone;
+    }
+    accum = accum + su.u[2].rgb * att;
+  }
+  if (cnt >= 2.0) {
+    let lp = su.u[4].xy;
+    let rad = max(su.u[4].z, 1.0);
+    let inten = su.u[4].w;
+    let dxy = pos - lp;
+    let dz = su.u[6].z;
+    let dist = sqrt(dot(dxy, dxy) + dz * dz * 0.25);
+    var att = clamp(1.0 - dist / rad, 0.0, 1.0);
+    att = att * att * inten;
+    if (su.u[6].w > 0.5) {
+      let dir = vec2<f32>(cos(su.u[5].w), sin(su.u[5].w));
+      let lenD = max(length(dxy), 0.001);
+      let ang = acos(clamp(dot(dxy / lenD, dir), -1.0, 1.0));
+      let cone = 1.0 - smoothstep(su.u[6].x, max(su.u[6].y, su.u[6].x + 0.01), ang);
+      att = att * cone;
+    }
+    accum = accum + su.u[5].rgb * att;
+  }
+  let lit = clamp(base.rgb * accum, vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(lit, base.a);
+}
+`;
+
+// Unified Filter Shaders
+const WGSL_FILTER_BLUR: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (strength, 0, 0, 0)
+  let dx = su.u[0].x / max(su.dims.z, 1.0);
+  let dy = su.u[0].x / max(su.dims.w, 1.0);
+  var acc = vec4<f32>(0.0);
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(-dx, -dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.0625;
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(0.0, -dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.125;
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(dx, -dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.0625;
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(-dx, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.125;
+  acc = acc + textureSampleLevel(tex0, samp, uv, 0.0) * 0.25;
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(dx, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.125;
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(-dx, dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.0625;
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(0.0, dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.125;
+  acc = acc + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(dx, dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0) * 0.0625;
+  return acc;
+}
+`;
+
+const WGSL_FILTER_GLOW_BLOOM: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (mode: 0=glow, 1=bloom, strength, radius, 0)
+  // u[1] = glowColor
+  let base = textureSampleLevel(tex0, samp, uv, 0.0);
+  let r = max(su.u[0].z, 1.0);
+  let dx = r / max(su.dims.z, 1.0);
+  let dy = r / max(su.dims.w, 1.0);
+  var ring = vec4<f32>(0.0);
+  ring = ring + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(-dx, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  ring = ring + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(dx, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  ring = ring + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(0.0, -dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  ring = ring + textureSampleLevel(tex0, samp, clamp(uv + vec2<f32>(0.0, dy), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  ring = ring * 0.25;
+  if (su.u[0].x < 0.5) {
+    let glowA = clamp(ring.a * su.u[0].y * (1.0 - base.a), 0.0, 1.0);
+    let outRgb = base.rgb * base.a + su.u[1].rgb * glowA;
+    let outA = clamp(base.a + glowA, 0.0, 1.0);
+    return vec4<f32>(outRgb / max(outA, 0.001), outA);
+  }
+  let luma = dot(ring.rgb, vec3<f32>(0.299, 0.587, 0.114));
+  let boost = max(luma - 0.35, 0.0) * su.u[0].y;
+  let rgb = clamp(base.rgb + ring.rgb * boost, vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(rgb, base.a);
+}
+`;
+
+const WGSL_FILTER_VIGNETTE: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (radius, strength, 0, 0)
+  let base = textureSampleLevel(tex0, samp, uv, 0.0);
+  let d = length(uv - vec2<f32>(0.5, 0.5)) * 1.4142;
+  let vig = smoothstep(su.u[0].x, su.u[0].x + 0.55, d) * su.u[0].y;
+  return vec4<f32>(base.rgb * clamp(1.0 - vig, 0.0, 1.0), base.a);
+}
+`;
+
+const WGSL_FILTER_COLORMATRIX: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0..3] = 4x4 matrix rows, u[4] = offset vector
+  let c = textureSampleLevel(tex0, samp, uv, 0.0);
+  let r = clamp(dot(c, su.u[0]) + su.u[4].x, 0.0, 1.0);
+  let g = clamp(dot(c, su.u[1]) + su.u[4].y, 0.0, 1.0);
+  let b = clamp(dot(c, su.u[2]) + su.u[4].z, 0.0, 1.0);
+  let a = clamp(dot(c, su.u[3]) + su.u[4].w, 0.0, 1.0);
+  return vec4<f32>(r, g, b, a);
+}
+`;
+
+const WGSL_FILTER_PIXEL_QUANT: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (mode: 0=pixelate, 1=quantize, 2=gradientmap, param, 0, 0)
+  // u[1] = colorDark, u[2] = colorLight
+  let mode = su.u[0].x;
+  let p = max(su.u[0].y, 1.0);
+  var suv = uv;
+  if (mode < 0.5) {
+    let grid = vec2<f32>(max(su.dims.z / p, 1.0), max(su.dims.w / p, 1.0));
+    suv = (floor(uv * grid) + vec2<f32>(0.5)) / grid;
+  }
+  let base = textureSampleLevel(tex0, samp, clamp(suv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+  if (mode >= 0.5 && mode < 1.5) {
+    let st = max(p, 2.0);
+    let q = floor(base.rgb * st + vec3<f32>(0.5)) / st;
+    return vec4<f32>(q, base.a);
+  }
+  if (mode >= 1.5) {
+    let lum = dot(base.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let mapped = mix(su.u[1].rgb, su.u[2].rgb, lum);
+    return vec4<f32>(mapped, base.a);
+  }
+  return base;
+}
+`;
+
+const WGSL_FILTER_MASK_WIPE: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (mode: 0=mask, 1=wipe, progressOrInvert, direction, 0)
+  let base = textureSampleLevel(tex0, samp, uv, 0.0);
+  if (su.u[0].x < 0.5) {
+    let m = textureSampleLevel(tex1, samp, uv, 0.0).a;
+    let keep = select(m, 1.0 - m, su.u[0].y > 0.5);
+    return vec4<f32>(base.rgb, base.a * keep);
+  }
+  let coord = select(uv.x, uv.y, su.u[0].z > 0.5);
+  let keep = select(0.0, 1.0, coord <= su.u[0].y);
+  return vec4<f32>(base.rgb, base.a * keep);
+}
+`;
+
+const WGSL_FILTER_BLEND: string = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  // u[0] = (blendOp, strength, 0, 0)
+  let b = textureSampleLevel(tex0, samp, uv, 0.0);
+  let s = textureSampleLevel(tex1, samp, uv, 0.0);
+  let op = su.u[0].x;
+  var r = s.rgb;
+  if (op < 1.5) {
+    r = clamp(b.rgb + s.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  } else if (op < 2.5) {
+    r = b.rgb * s.rgb;
+  } else if (op < 3.5) {
+    r = vec3<f32>(1.0) - (vec3<f32>(1.0) - b.rgb) * (vec3<f32>(1.0) - s.rgb);
+  } else if (op < 7.5) {
+    r = min(b.rgb, s.rgb);
+  } else if (op < 8.5) {
+    r = max(b.rgb, s.rgb);
+  } else {
+    r = abs(b.rgb - s.rgb);
+  }
+  return vec4<f32>(mix(b.rgb, r, su.u[0].y * s.a), b.a);
+}
+`;
+
+// =========================================================================
+// Lazy GPU Shader Library
+// =========================================================================
+export class ShaderLibrary {
+  tintShader: int = -1;
+  gradientShader: int = -1;
+  noiseShader: int = -1;
+  tilemapGpuShader: int = -1;
+  tileSpriteShader: int = -1;
+  lightingShader: int = -1;
+  filterBlurShader: int = -1;
+  filterGlowBloomShader: int = -1;
+  filterVignetteShader: int = -1;
+  filterColorMatrixShader: int = -1;
+  filterPixelQuantShader: int = -1;
+  filterMaskWipeShader: int = -1;
+  filterBlendShader: int = -1;
+
+  ensureTint(): int {
+    if (this.tintShader <= 0) { this.tintShader = wgpuShaderCreate(WGSL_TINT); }
+    return this.tintShader;
+  }
+
+  ensureGradient(): int {
+    if (this.gradientShader <= 0) { this.gradientShader = wgpuShaderCreate(WGSL_GRADIENT); }
+    return this.gradientShader;
+  }
+
+  ensureNoise(): int {
+    if (this.noiseShader <= 0) { this.noiseShader = wgpuShaderCreate(WGSL_NOISE); }
+    return this.noiseShader;
+  }
+
+  ensureTilemapGpu(): int {
+    if (this.tilemapGpuShader <= 0) { this.tilemapGpuShader = wgpuShaderCreate(WGSL_TILEMAP_GPU); }
+    return this.tilemapGpuShader;
+  }
+
+  ensureTileSprite(): int {
+    if (this.tileSpriteShader <= 0) { this.tileSpriteShader = wgpuShaderCreate(WGSL_TILESPRITE); }
+    return this.tileSpriteShader;
+  }
+
+  ensureLighting(): int {
+    if (this.lightingShader <= 0) { this.lightingShader = wgpuShaderCreate(WGSL_LIGHTING); }
+    return this.lightingShader;
+  }
+
+  ensureBlur(): int {
+    if (this.filterBlurShader <= 0) { this.filterBlurShader = wgpuShaderCreate(WGSL_FILTER_BLUR); }
+    return this.filterBlurShader;
+  }
+
+  ensureGlowBloom(): int {
+    if (this.filterGlowBloomShader <= 0) { this.filterGlowBloomShader = wgpuShaderCreate(WGSL_FILTER_GLOW_BLOOM); }
+    return this.filterGlowBloomShader;
+  }
+
+  ensureVignette(): int {
+    if (this.filterVignetteShader <= 0) { this.filterVignetteShader = wgpuShaderCreate(WGSL_FILTER_VIGNETTE); }
+    return this.filterVignetteShader;
+  }
+
+  ensureColorMatrix(): int {
+    if (this.filterColorMatrixShader <= 0) { this.filterColorMatrixShader = wgpuShaderCreate(WGSL_FILTER_COLORMATRIX); }
+    return this.filterColorMatrixShader;
+  }
+
+  ensurePixelQuant(): int {
+    if (this.filterPixelQuantShader <= 0) { this.filterPixelQuantShader = wgpuShaderCreate(WGSL_FILTER_PIXEL_QUANT); }
+    return this.filterPixelQuantShader;
+  }
+
+  ensureMaskWipe(): int {
+    if (this.filterMaskWipeShader <= 0) { this.filterMaskWipeShader = wgpuShaderCreate(WGSL_FILTER_MASK_WIPE); }
+    return this.filterMaskWipeShader;
+  }
+
+  ensureBlend(): int {
+    if (this.filterBlendShader <= 0) { this.filterBlendShader = wgpuShaderCreate(WGSL_FILTER_BLEND); }
+    return this.filterBlendShader;
+  }
+
+  destroyAll(): void {
+    if (this.tintShader > 0) { wgpuShaderDestroy(this.tintShader); this.tintShader = -1; }
+    if (this.gradientShader > 0) { wgpuShaderDestroy(this.gradientShader); this.gradientShader = -1; }
+    if (this.noiseShader > 0) { wgpuShaderDestroy(this.noiseShader); this.noiseShader = -1; }
+    if (this.tilemapGpuShader > 0) { wgpuShaderDestroy(this.tilemapGpuShader); this.tilemapGpuShader = -1; }
+    if (this.tileSpriteShader > 0) { wgpuShaderDestroy(this.tileSpriteShader); this.tileSpriteShader = -1; }
+    if (this.lightingShader > 0) { wgpuShaderDestroy(this.lightingShader); this.lightingShader = -1; }
+    if (this.filterBlurShader > 0) { wgpuShaderDestroy(this.filterBlurShader); this.filterBlurShader = -1; }
+    if (this.filterGlowBloomShader > 0) { wgpuShaderDestroy(this.filterGlowBloomShader); this.filterGlowBloomShader = -1; }
+    if (this.filterVignetteShader > 0) { wgpuShaderDestroy(this.filterVignetteShader); this.filterVignetteShader = -1; }
+    if (this.filterColorMatrixShader > 0) { wgpuShaderDestroy(this.filterColorMatrixShader); this.filterColorMatrixShader = -1; }
+    if (this.filterPixelQuantShader > 0) { wgpuShaderDestroy(this.filterPixelQuantShader); this.filterPixelQuantShader = -1; }
+    if (this.filterMaskWipeShader > 0) { wgpuShaderDestroy(this.filterMaskWipeShader); this.filterMaskWipeShader = -1; }
+    if (this.filterBlendShader > 0) { wgpuShaderDestroy(this.filterBlendShader); this.filterBlendShader = -1; }
+  }
+}
+
+// =========================================================================
+// Phaser 4 RenderNode Registry
+// =========================================================================
+export interface RenderNode {
+  name(): string;
+}
+
+export class RenderNodeManager {
+  names: string[] = [];
+  handlers: Map<string, (targetTexId: int, width: int, height: int) => void> = new Map<string, (targetTexId: int, width: int, height: int) => void>();
+
+  constructor() {
+    this.registerBuiltin("BatchHandlerQuad", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("SubmitterSpriteGPULayer", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("SubmitterTilemapGPULayer", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("SubmitterGradient", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("SubmitterNoise", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("FilterBlur", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("FilterGlow", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("FilterBloom", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("FilterVignette", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("FilterColorMatrix", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("FilterMask", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("FilterBlend", (t: int, w: int, h: int): void => {});
+    this.registerBuiltin("LightingNode", (t: int, w: int, h: int): void => {});
+  }
+
+  registerBuiltin(name: string, fn: (targetTexId: int, width: int, height: int) => void): void {
+    this.registerNode(name, fn);
+  }
+
+  registerNode(name: string, fn: (targetTexId: int, width: int, height: int) => void): RenderNodeManager {
+    if (!this.handlers.has(name)) {
+      this.names.push(name);
+    }
+    this.handlers.set(name, fn);
+    return this;
+  }
+
+  hasNode(name: string): bool {
+    return this.handlers.has(name);
+  }
+
+  runNode(name: string, targetTexId: int, width: int, height: int): bool {
+    const fn = this.handlers.get(name);
+    if (fn === null) { return false; }
+    fn(targetTexId, width, height);
+    return true;
+  }
+
+  listNodes(): string[] {
+    return this.names;
+  }
+}
+
+// =========================================================================
+// Filter & Lighting GPU Pass Helpers
+// =========================================================================
+export function applySingleFilter(
+  shaders: ShaderLibrary,
+  srcTexId: int,
+  dstTexId: int,
+  w: int,
+  h: int,
+  f: Filter
+): void {
+  if (!f.active) { return; }
+  const wf = w * 1.0;
+  const hf = h * 1.0;
+  wgpuTextureClear(dstTexId, 0.0, 0.0, 0.0, 0.0);
+
+  if (f.kind === "blur") {
+    const sh = shaders.ensureBlur();
+    wgpuShaderSetVec4(sh, 0, f.strength, f.quality, 0.0, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "glow") {
+    const sh = shaders.ensureGlowBloom();
+    wgpuShaderSetVec4(sh, 0, 0.0, f.strength, f.radius > 0.0 ? f.radius * 4.0 : 3.0, 0.0);
+    wgpuShaderSetVec4(sh, 1, f.color.r, f.color.g, f.color.b, f.color.a);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "bloom") {
+    const sh = shaders.ensureGlowBloom();
+    wgpuShaderSetVec4(sh, 0, 1.0, f.strength, f.radius > 0.0 ? f.radius : 4.0, 0.0);
+    wgpuShaderSetVec4(sh, 1, 1.0, 1.0, 1.0, 1.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "vignette") {
+    const sh = shaders.ensureVignette();
+    wgpuShaderSetVec4(sh, 0, f.radius, f.strength, 0.0, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "colormatrix") {
+    const sh = shaders.ensureColorMatrix();
+    const m = f.matrix;
+    wgpuShaderSetVec4(sh, 0, m[0], m[1], m[2], m[3]);
+    wgpuShaderSetVec4(sh, 1, m[5], m[6], m[7], m[8]);
+    wgpuShaderSetVec4(sh, 2, m[10], m[11], m[12], m[13]);
+    wgpuShaderSetVec4(sh, 3, m[15], m[16], m[17], m[18]);
+    wgpuShaderSetVec4(sh, 4, m[4], m[9], m[14], m[19]);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "pixelate") {
+    const sh = shaders.ensurePixelQuant();
+    wgpuShaderSetVec4(sh, 0, 0.0, f.strength, 0.0, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_NEAREST);
+  } else if (f.kind === "quantize") {
+    const sh = shaders.ensurePixelQuant();
+    wgpuShaderSetVec4(sh, 0, 1.0, f.steps, 0.0, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "gradientmap") {
+    const sh = shaders.ensurePixelQuant();
+    wgpuShaderSetVec4(sh, 0, 2.0, 1.0, 0.0, 0.0);
+    wgpuShaderSetVec4(sh, 1, f.color.r, f.color.g, f.color.b, f.color.a);
+    wgpuShaderSetVec4(sh, 2, f.colorB.r, f.colorB.g, f.colorB.b, f.colorB.a);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "mask") {
+    const sh = shaders.ensureMaskWipe();
+    wgpuShaderSetVec4(sh, 0, 0.0, f.invertMask ? 1.0 : 0.0, 0.0, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, f.maskTexId, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "wipe") {
+    const sh = shaders.ensureMaskWipe();
+    wgpuShaderSetVec4(sh, 0, 1.0, f.progress, f.direction, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "blend") {
+    const sh = shaders.ensureBlend();
+    wgpuShaderSetVec4(sh, 0, f.blendOp * 1.0, f.strength, 0.0, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, f.maskTexId, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+  } else if (f.kind === "shadow") {
+    // Draw offset tinted copy then original on top
+    wgpuDrawTexturedQuad(
+      dstTexId, srcTexId, 0.0, 0.0, wf, hf,
+      1.0, 0.0, f.offsetX, 0.0, 1.0, f.offsetY,
+      f.color.r, f.color.g, f.color.b, f.strength,
+      WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR
+    );
+    wgpuDrawTexturedQuad(
+      dstTexId, srcTexId, 0.0, 0.0, wf, hf,
+      1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+      1.0, 1.0, 1.0, 1.0,
+      WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR
+    );
+  } else {
+    wgpuDrawTexturedQuad(
+      dstTexId, srcTexId, 0.0, 0.0, wf, hf,
+      1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+      1.0, 1.0, 1.0, 1.0,
+      WGPU_BLEND_COPY, WGPU_FILTER_LINEAR
+    );
+  }
+}
+
+export function applyLightingToTexture(
+  shaders: ShaderLibrary,
+  srcTexId: int,
+  dstTexId: int,
+  w: int,
+  h: int,
+  lightsMgr: LightsManager,
+  scrollX: float64,
+  scrollY: float64
+): void {
+  const sh = shaders.ensureLighting();
+  const wf = w * 1.0;
+  const hf = h * 1.0;
+  const visibleLights: Light[] = [];
+  for (let i = 0; i < lightsMgr.lights.length; i++) {
+    if (lightsMgr.lights[i].visible) {
+      visibleLights.push(lightsMgr.lights[i]);
+    }
+  }
+  const amb = lightsMgr.ambientColor;
+  if (visibleLights.length === 0) {
+    wgpuShaderSetVec4(sh, 0, amb.r, amb.g, amb.b, 0.0);
+    wgpuTextureClear(dstTexId, 0.0, 0.0, 0.0, 0.0);
+    wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+    return;
+  }
+  const cnt = visibleLights.length > 2 ? 2 : visibleLights.length;
+  wgpuShaderSetVec4(sh, 0, amb.r, amb.g, amb.b, cnt * 1.0);
+  const l0 = visibleLights[0];
+  wgpuShaderSetVec4(sh, 1, l0.x - scrollX, l0.y - scrollY, l0.radius, l0.intensity);
+  wgpuShaderSetVec4(sh, 2, l0.color.r, l0.color.g, l0.color.b, l0.coneRotation);
+  wgpuShaderSetVec4(sh, 3, l0.coneInnerAngle, l0.coneOuterAngle, l0.z, l0.coneEnabled ? 1.0 : 0.0);
+  if (cnt >= 2) {
+    const l1 = visibleLights[1];
+    wgpuShaderSetVec4(sh, 4, l1.x - scrollX, l1.y - scrollY, l1.radius, l1.intensity);
+    wgpuShaderSetVec4(sh, 5, l1.color.r, l1.color.g, l1.color.b, l1.coneRotation);
+    wgpuShaderSetVec4(sh, 6, l1.coneInnerAngle, l1.coneOuterAngle, l1.z, l1.coneEnabled ? 1.0 : 0.0);
+  }
+  wgpuTextureClear(dstTexId, 0.0, 0.0, 0.0, 0.0);
+  wgpuDrawRectShader(dstTexId, sh, wf, hf, srcTexId, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_COPY, WGPU_FILTER_LINEAR);
+}

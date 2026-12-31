@@ -1,0 +1,694 @@
+// eris-phaser/src/math.ers — Phaser 4 Math, Geom, Display.Color, Easing, RandomDataGenerator.
+
+export const PI: float64 = 3.141592653589793;
+export const TAU: float64 = 6.283185307179586; // Phaser 4 corrected: PI * 2
+export const PI2: float64 = 6.283185307179586;
+export const HALF_PI: float64 = 1.5707963267948966;
+export const DEG_TO_RAD: float64 = 0.017453292519943295;
+export const RAD_TO_DEG: float64 = 57.29577951308232;
+
+export function floorInt(x: float64): int {
+  if (x >= 0.0) {
+    let step = 1;
+    let val = 0;
+    while ((step * 2) * 1.0 <= x) {
+      step = step * 2;
+    }
+    while (step >= 1) {
+      if ((val + step) * 1.0 <= x) {
+        val = val + step;
+      }
+      step = step >> 1;
+    }
+    return val;
+  }
+  const pos = -x;
+  let step = 1;
+  let val = 0;
+  while ((step * 2) * 1.0 < pos) {
+    step = step * 2;
+  }
+  while (step >= 1) {
+    if ((val + step) * 1.0 < pos) {
+      val = val + step;
+    }
+    step = step >> 1;
+  }
+  if ((val * 1.0) === pos) {
+    return -val;
+  }
+  return -(val + 1);
+}
+
+export function ceilInt(x: float64): int {
+  const f = floorInt(x);
+  return (f * 1.0) < x ? f + 1 : f;
+}
+
+export function roundInt(x: float64): int {
+  return floorInt(x + 0.5);
+}
+
+export function clamp(v: float64, lo: float64, hi: float64): float64 {
+  if (v < lo) { return lo; }
+  if (v > hi) { return hi; }
+  return v;
+}
+
+export function clamp01(v: float64): float64 {
+  return clamp(v, 0.0, 1.0);
+}
+
+export function clampInt(v: int, lo: int, hi: int): int {
+  if (v < lo) { return lo; }
+  if (v > hi) { return hi; }
+  return v;
+}
+
+export function linear(a: float64, b: float64, t: float64): float64 {
+  return a + (b - a) * t;
+}
+
+export function smoothstep(x: float64, minV: float64, maxV: float64): float64 {
+  if (x <= minV) { return 0.0; }
+  if (x >= maxV) { return 1.0; }
+  const t = (x - minV) / (maxV - minV);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+export function smootherstep(x: float64, minV: float64, maxV: float64): float64 {
+  if (x <= minV) { return 0.0; }
+  if (x >= maxV) { return 1.0; }
+  const t = (x - minV) / (maxV - minV);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+export function degToRad(deg: float64): float64 {
+  return deg * DEG_TO_RAD;
+}
+
+export function radToDeg(rad: float64): float64 {
+  return rad * RAD_TO_DEG;
+}
+
+export function wrap(value: float64, minV: float64, maxV: float64): float64 {
+  const range = maxV - minV;
+  if (range <= 0.0) { return minV; }
+  let v = value - minV;
+  const k = floorInt(v / range);
+  return minV + (v - (k * 1.0) * range);
+}
+
+export function wrapInt(value: int, minV: int, maxV: int): int {
+  const range = maxV - minV;
+  if (range <= 0) { return minV; }
+  let v = (value - minV) % range;
+  if (v < 0) { v = v + range; }
+  return minV + v;
+}
+
+export function distanceSquared(x1: float64, y1: float64, x2: float64, y2: float64): float64 {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  return dx * dx + dy * dy;
+}
+
+export function distanceBetween(x1: float64, y1: float64, x2: float64, y2: float64): float64 {
+  return Math.sqrt(distanceSquared(x1, y1, x2, y2));
+}
+
+export function angleBetween(x1: float64, y1: float64, x2: float64, y2: float64): float64 {
+  return Math.atan2(y2 - y1, x2 - x1);
+}
+
+export function lerpAngle(a: float64, b: float64, t: float64): float64 {
+  let diff = wrap(b - a, -PI, PI);
+  return a + diff * t;
+}
+
+// --- RandomDataGenerator (deterministic xorshift32) ---
+export class RandomDataGenerator {
+  state: int = 2463534242;
+
+  constructor(seed: int) {
+    this.state = seed === 0 ? 2463534242 : (seed & 0x7fffffff);
+    if (this.state === 0) { this.state = 1337; }
+  }
+
+  nextUint(): int {
+    let x = this.state & 0x7fffffff;
+    x = (x ^ ((x << 13) & 0x7fffffff)) & 0x7fffffff;
+    x = (x ^ (x >> 17)) & 0x7fffffff;
+    x = (x ^ ((x << 5) & 0x7fffffff)) & 0x7fffffff;
+    this.state = x === 0 ? 1 : x;
+    return this.state;
+  }
+
+  frac(): float64 {
+    return (this.nextUint() * 1.0) / 2147483648.0;
+  }
+
+  between(minV: int, maxV: int): int {
+    if (maxV <= minV) { return minV; }
+    const span = (maxV - minV + 1) * 1.0;
+    return minV + floorInt(this.frac() * span);
+  }
+
+  realInRange(minV: float64, maxV: float64): float64 {
+    return minV + this.frac() * (maxV - minV);
+  }
+
+  pickInt(arr: int[]): int {
+    if (arr.length === 0) { return 0; }
+    return arr[this.between(0, arr.length - 1)];
+  }
+
+  pickString(arr: string[]): string {
+    if (arr.length === 0) { return ""; }
+    return arr[this.between(0, arr.length - 1)];
+  }
+}
+
+// --- Vector2 (replaces Geom.Point in Phaser 4) ---
+export class Vector2 {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+
+  constructor(x: float64, y: float64) {
+    this.x = x;
+    this.y = y;
+  }
+
+  set(x: float64, y: float64): Vector2 {
+    this.x = x;
+    this.y = y;
+    return this;
+  }
+
+  copy(src: Vector2): Vector2 {
+    this.x = src.x;
+    this.y = src.y;
+    return this;
+  }
+
+  clone(): Vector2 {
+    return new Vector2(this.x, this.y);
+  }
+
+  add(v: Vector2): Vector2 {
+    this.x = this.x + v.x;
+    this.y = this.y + v.y;
+    return this;
+  }
+
+  subtract(v: Vector2): Vector2 {
+    this.x = this.x - v.x;
+    this.y = this.y - v.y;
+    return this;
+  }
+
+  scale(s: float64): Vector2 {
+    this.x = this.x * s;
+    this.y = this.y * s;
+    return this;
+  }
+
+  lengthSq(): float64 {
+    return this.x * this.x + this.y * this.y;
+  }
+
+  length(): float64 {
+    return Math.sqrt(this.lengthSq());
+  }
+
+  normalize(): Vector2 {
+    const l = this.length();
+    if (l > 0.0000001) {
+      this.x = this.x / l;
+      this.y = this.y / l;
+    }
+    return this;
+  }
+
+  dot(v: Vector2): float64 {
+    return this.x * v.x + this.y * v.y;
+  }
+
+  cross(v: Vector2): float64 {
+    return this.x * v.y - this.y * v.x;
+  }
+
+  angle(): float64 {
+    let a = Math.atan2(this.y, this.x);
+    if (a < 0.0) { a = a + TAU; }
+    return a;
+  }
+
+  rotate(theta: float64): Vector2 {
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    const nx = this.x * c - this.y * s;
+    const ny = this.x * s + this.y * c;
+    this.x = nx;
+    this.y = ny;
+    return this;
+  }
+
+  lerp(v: Vector2, t: float64): Vector2 {
+    this.x = this.x + (v.x - this.x) * t;
+    this.y = this.y + (v.y - this.y) * t;
+    return this;
+  }
+
+  distance(v: Vector2): float64 {
+    return distanceBetween(this.x, this.y, v.x, v.y);
+  }
+}
+
+export class Vector3 {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  z: float64 = 0.0;
+
+  constructor(x: float64, y: float64, z: float64) {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+  }
+
+  set(x: float64, y: float64, z: float64): Vector3 {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+    return this;
+  }
+
+  clone(): Vector3 {
+    return new Vector3(this.x, this.y, this.z);
+  }
+
+  length(): float64 {
+    return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z);
+  }
+}
+
+export class Vector4 {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  z: float64 = 0.0;
+  w: float64 = 0.0;
+
+  constructor(x: float64, y: float64, z: float64, w: float64) {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+    this.w = w;
+  }
+
+  set(x: float64, y: float64, z: float64, w: float64): Vector4 {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+    this.w = w;
+    return this;
+  }
+
+  clone(): Vector4 {
+    return new Vector4(this.x, this.y, this.z, this.w);
+  }
+}
+
+// --- Matrix2D (2x3 affine) ---
+export class Matrix2D {
+  a: float64 = 1.0;
+  b: float64 = 0.0;
+  c: float64 = 0.0;
+  d: float64 = 1.0;
+  tx: float64 = 0.0;
+  ty: float64 = 0.0;
+
+  identity(): Matrix2D {
+    this.a = 1.0; this.b = 0.0;
+    this.c = 0.0; this.d = 1.0;
+    this.tx = 0.0; this.ty = 0.0;
+    return this;
+  }
+
+  setTo(a: float64, b: float64, c: float64, d: float64, tx: float64, ty: float64): Matrix2D {
+    this.a = a; this.b = b;
+    this.c = c; this.d = d;
+    this.tx = tx; this.ty = ty;
+    return this;
+  }
+
+  clone(): Matrix2D {
+    const m = new Matrix2D();
+    m.setTo(this.a, this.b, this.c, this.d, this.tx, this.ty);
+    return m;
+  }
+
+  translate(x: float64, y: float64): Matrix2D {
+    this.tx = this.tx + this.a * x + this.c * y;
+    this.ty = this.ty + this.b * x + this.d * y;
+    return this;
+  }
+
+  scale(sx: float64, sy: float64): Matrix2D {
+    this.a = this.a * sx;
+    this.b = this.b * sx;
+    this.c = this.c * sy;
+    this.d = this.d * sy;
+    return this;
+  }
+
+  rotate(theta: float64): Matrix2D {
+    const cs = Math.cos(theta);
+    const sn = Math.sin(theta);
+    const na = this.a * cs + this.c * sn;
+    const nb = this.b * cs + this.d * sn;
+    const nc = this.c * cs - this.a * sn;
+    const nd = this.d * cs - this.b * sn;
+    this.a = na; this.b = nb;
+    this.c = nc; this.d = nd;
+    return this;
+  }
+
+  multiply(o: Matrix2D): Matrix2D {
+    const na = this.a * o.a + this.c * o.b;
+    const nb = this.b * o.a + this.d * o.b;
+    const nc = this.a * o.c + this.c * o.d;
+    const nd = this.b * o.c + this.d * o.d;
+    const ntx = this.a * o.tx + this.c * o.ty + this.tx;
+    const nty = this.b * o.tx + this.d * o.ty + this.ty;
+    this.a = na; this.b = nb;
+    this.c = nc; this.d = nd;
+    this.tx = ntx; this.ty = nty;
+    return this;
+  }
+
+  transformX(x: float64, y: float64): float64 {
+    return this.a * x + this.c * y + this.tx;
+  }
+
+  transformY(x: float64, y: float64): float64 {
+    return this.b * x + this.d * y + this.ty;
+  }
+
+  invert(): Matrix2D {
+    const det = this.a * this.d - this.b * this.c;
+    if (Math.abs(det) < 0.000000000001) {
+      return this.identity();
+    }
+    const inv = 1.0 / det;
+    const na = this.d * inv;
+    const nb = -this.b * inv;
+    const nc = -this.c * inv;
+    const nd = this.a * inv;
+    const ntx = (this.c * this.ty - this.d * this.tx) * inv;
+    const nty = (this.b * this.tx - this.a * this.ty) * inv;
+    this.a = na; this.b = nb;
+    this.c = nc; this.d = nd;
+    this.tx = ntx; this.ty = nty;
+    return this;
+  }
+}
+
+// --- Display.Color ---
+function hexDigit(cp: int): int {
+  if (cp >= 48 && cp <= 57) { return cp - 48; }
+  if (cp >= 65 && cp <= 70) { return cp - 55; }
+  if (cp >= 97 && cp <= 102) { return cp - 87; }
+  return 0;
+}
+
+export class Color {
+  r: float64 = 1.0;
+  g: float64 = 1.0;
+  b: float64 = 1.0;
+  a: float64 = 1.0;
+
+  constructor(r: float64, g: float64, b: float64, a: float64) {
+    this.r = clamp01(r);
+    this.g = clamp01(g);
+    this.b = clamp01(b);
+    this.a = clamp01(a);
+  }
+
+  clone(): Color {
+    return new Color(this.r, this.g, this.b, this.a);
+  }
+
+  toInt24(): int {
+    const ri = clampInt(roundInt(this.r * 255.0), 0, 255);
+    const gi = clampInt(roundInt(this.g * 255.0), 0, 255);
+    const bi = clampInt(roundInt(this.b * 255.0), 0, 255);
+    return (ri << 16) | (gi << 8) | bi;
+  }
+
+  lerp(other: Color, t: float64): Color {
+    const u = clamp01(t);
+    return new Color(
+      linear(this.r, other.r, u),
+      linear(this.g, other.g, u),
+      linear(this.b, other.b, u),
+      linear(this.a, other.a, u)
+    );
+  }
+}
+
+export function colorFromHex(hex: int): Color {
+  const r = (((hex >> 16) & 255) * 1.0) / 255.0;
+  const g = (((hex >> 8) & 255) * 1.0) / 255.0;
+  const b = ((hex & 255) * 1.0) / 255.0;
+  return new Color(r, g, b, 1.0);
+}
+
+export function colorFromHexA(hex: int, alpha: float64): Color {
+  const c = colorFromHex(hex);
+  c.a = clamp01(alpha);
+  return c;
+}
+
+export function colorFromRGBA255(r: int, g: int, b: int, a: int): Color {
+  return new Color((r * 1.0) / 255.0, (g * 1.0) / 255.0, (b * 1.0) / 255.0, (a * 1.0) / 255.0);
+}
+
+export function colorFromHexString(s: string): Color {
+  let start = 0;
+  if (s.length > 0 && (s.codePointAt(0) ?? 0) === 35) { start = 1; }
+  const n = s.length - start;
+  if (n === 3) {
+    const r = hexDigit(s.codePointAt(start) ?? 0) * 17;
+    const g = hexDigit(s.codePointAt(start + 1) ?? 0) * 17;
+    const b = hexDigit(s.codePointAt(start + 2) ?? 0) * 17;
+    return colorFromRGBA255(r, g, b, 255);
+  }
+  if (n >= 6) {
+    const r = (hexDigit(s.codePointAt(start) ?? 0) << 4) | hexDigit(s.codePointAt(start + 1) ?? 0);
+    const g = (hexDigit(s.codePointAt(start + 2) ?? 0) << 4) | hexDigit(s.codePointAt(start + 3) ?? 0);
+    const b = (hexDigit(s.codePointAt(start + 4) ?? 0) << 4) | hexDigit(s.codePointAt(start + 5) ?? 0);
+    let a = 255;
+    if (n >= 8) {
+      a = (hexDigit(s.codePointAt(start + 6) ?? 0) << 4) | hexDigit(s.codePointAt(start + 7) ?? 0);
+    }
+    return colorFromRGBA255(r, g, b, a);
+  }
+  return new Color(1.0, 1.0, 1.0, 1.0);
+}
+
+export function colorFromHSV(h: float64, s: float64, v: float64): Color {
+  const hh = wrap(h, 0.0, 1.0) * 6.0;
+  const i = floorInt(hh);
+  const f = hh - (i * 1.0);
+  const p = v * (1.0 - s);
+  const q = v * (1.0 - f * s);
+  const t = v * (1.0 - (1.0 - f) * s);
+  const m = i % 6;
+  if (m === 0) { return new Color(v, t, p, 1.0); }
+  if (m === 1) { return new Color(q, v, p, 1.0); }
+  if (m === 2) { return new Color(p, v, t, 1.0); }
+  if (m === 3) { return new Color(p, q, v, 1.0); }
+  if (m === 4) { return new Color(t, p, v, 1.0); }
+  return new Color(v, p, q, 1.0);
+}
+
+// --- Geometry ---
+export class GeomRectangle {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  width: float64 = 0.0;
+  height: float64 = 0.0;
+
+  constructor(x: float64, y: float64, width: float64, height: float64) {
+    this.x = x;
+    this.y = y;
+    this.width = width;
+    this.height = height;
+  }
+
+  left(): float64 { return this.x; }
+  right(): float64 { return this.x + this.width; }
+  top(): float64 { return this.y; }
+  bottom(): float64 { return this.y + this.height; }
+  centerX(): float64 { return this.x + this.width * 0.5; }
+  centerY(): float64 { return this.y + this.height * 0.5; }
+
+  contains(px: float64, py: float64): bool {
+    return px >= this.x && px <= this.x + this.width && py >= this.y && py <= this.y + this.height;
+  }
+}
+
+export class GeomCircle {
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  radius: float64 = 0.0;
+
+  constructor(x: float64, y: float64, radius: float64) {
+    this.x = x;
+    this.y = y;
+    this.radius = radius;
+  }
+
+  contains(px: float64, py: float64): bool {
+    return distanceSquared(this.x, this.y, px, py) <= this.radius * this.radius;
+  }
+}
+
+export class GeomLine {
+  x1: float64 = 0.0;
+  y1: float64 = 0.0;
+  x2: float64 = 0.0;
+  y2: float64 = 0.0;
+
+  constructor(x1: float64, y1: float64, x2: float64, y2: float64) {
+    this.x1 = x1; this.y1 = y1;
+    this.x2 = x2; this.y2 = y2;
+  }
+
+  length(): float64 {
+    return distanceBetween(this.x1, this.y1, this.x2, this.y2);
+  }
+}
+
+export class GeomTriangle {
+  x1: float64 = 0.0;
+  y1: float64 = 0.0;
+  x2: float64 = 0.0;
+  y2: float64 = 0.0;
+  x3: float64 = 0.0;
+  y3: float64 = 0.0;
+
+  constructor(x1: float64, y1: float64, x2: float64, y2: float64, x3: float64, y3: float64) {
+    this.x1 = x1; this.y1 = y1;
+    this.x2 = x2; this.y2 = y2;
+    this.x3 = x3; this.y3 = y3;
+  }
+}
+
+export class GeomPolygon {
+  points: Vector2[] = [];
+
+  constructor(points: Vector2[]) {
+    this.points = points;
+  }
+}
+
+export function pointInRect(px: float64, py: float64, rx: float64, ry: float64, rw: float64, rh: float64): bool {
+  return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
+}
+
+export function pointInCircle(px: float64, py: float64, cx: float64, cy: float64, r: float64): bool {
+  return distanceSquared(px, py, cx, cy) <= r * r;
+}
+
+export function intersectsRectRect(
+  ax: float64, ay: float64, aw: float64, ah: float64,
+  bx: float64, by: float64, bw: float64, bh: float64
+): bool {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+export function intersectsCircleCircle(
+  ax: float64, ay: float64, ar: float64,
+  bx: float64, by: float64, br: float64
+): bool {
+  const rr = ar + br;
+  return distanceSquared(ax, ay, bx, by) <= rr * rr;
+}
+
+export function intersectsCircleRect(
+  cx: float64, cy: float64, cr: float64,
+  rx: float64, ry: float64, rw: float64, rh: float64
+): bool {
+  const closestX = clamp(cx, rx, rx + rw);
+  const closestY = clamp(cy, ry, ry + rh);
+  return distanceSquared(cx, cy, closestX, closestY) <= cr * cr;
+}
+
+// --- Easing ---
+export function easeLinear(t: float64): float64 { return t; }
+export function easeQuadIn(t: float64): float64 { return t * t; }
+export function easeQuadOut(t: float64): float64 { return t * (2.0 - t); }
+export function easeQuadInOut(t: float64): float64 {
+  return t < 0.5 ? 2.0 * t * t : -1.0 + (4.0 - 2.0 * t) * t;
+}
+export function easeCubicIn(t: float64): float64 { return t * t * t; }
+export function easeCubicOut(t: float64): float64 {
+  const u = t - 1.0;
+  return u * u * u + 1.0;
+}
+export function easeCubicInOut(t: float64): float64 {
+  return t < 0.5 ? 4.0 * t * t * t : (t - 1.0) * (2.0 * t - 2.0) * (2.0 * t - 2.0) + 1.0;
+}
+export function easeSineIn(t: float64): float64 { return 1.0 - Math.cos(t * HALF_PI); }
+export function easeSineOut(t: float64): float64 { return Math.sin(t * HALF_PI); }
+export function easeSineInOut(t: float64): float64 { return -0.5 * (Math.cos(PI * t) - 1.0); }
+export function easeExpoIn(t: float64): float64 { return t <= 0.0 ? 0.0 : Math.pow(2.0, 10.0 * (t - 1.0)); }
+export function easeExpoOut(t: float64): float64 { return t >= 1.0 ? 1.0 : 1.0 - Math.pow(2.0, -10.0 * t); }
+export function easeBackOut(t: float64): float64 {
+  const c1 = 1.70158;
+  const c3 = c1 + 1.0;
+  const u = t - 1.0;
+  return 1.0 + c3 * u * u * u + c1 * u * u;
+}
+export function easeBounceOut(t: float64): float64 {
+  const n1 = 7.5625;
+  const d1 = 2.75;
+  if (t < 1.0 / d1) {
+    return n1 * t * t;
+  } else if (t < 2.0 / d1) {
+    const u = t - 1.5 / d1;
+    return n1 * u * u + 0.75;
+  } else if (t < 2.5 / d1) {
+    const u = t - 2.25 / d1;
+    return n1 * u * u + 0.9375;
+  } else {
+    const u = t - 2.625 / d1;
+    return n1 * u * u + 0.984375;
+  }
+}
+export function easeElasticOut(t: float64): float64 {
+  if (t <= 0.0) { return 0.0; }
+  if (t >= 1.0) { return 1.0; }
+  const c4 = TAU / 3.0;
+  return Math.pow(2.0, -10.0 * t) * Math.sin((t * 10.0 - 0.75) * c4) + 1.0;
+}
+
+export function resolveEase(name: string, t: float64): float64 {
+  const u = clamp01(t);
+  if (name === "Quad.easeIn" || name === "Quad.In") { return easeQuadIn(u); }
+  if (name === "Quad.easeOut" || name === "Quad.Out") { return easeQuadOut(u); }
+  if (name === "Quad.easeInOut" || name === "Quad.InOut") { return easeQuadInOut(u); }
+  if (name === "Cubic.easeIn" || name === "Cubic.In") { return easeCubicIn(u); }
+  if (name === "Cubic.easeOut" || name === "Cubic.Out") { return easeCubicOut(u); }
+  if (name === "Cubic.easeInOut" || name === "Cubic.InOut") { return easeCubicInOut(u); }
+  if (name === "Sine.easeIn" || name === "Sine.In") { return easeSineIn(u); }
+  if (name === "Sine.easeOut" || name === "Sine.Out") { return easeSineOut(u); }
+  if (name === "Sine.easeInOut" || name === "Sine.InOut") { return easeSineInOut(u); }
+  if (name === "Expo.easeIn" || name === "Expo.In") { return easeExpoIn(u); }
+  if (name === "Expo.easeOut" || name === "Expo.Out") { return easeExpoOut(u); }
+  if (name === "Back.easeOut" || name === "Back.Out") { return easeBackOut(u); }
+  if (name === "Bounce.easeOut" || name === "Bounce.Out") { return easeBounceOut(u); }
+  if (name === "Elastic.easeOut" || name === "Elastic.Out") { return easeElasticOut(u); }
+  return easeLinear(u);
+}

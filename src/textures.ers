@@ -1,0 +1,494 @@
+// eris-phaser/src/textures.ers — Phaser 4 TextureManager, Texture, Frame, and PCT Atlas parser.
+
+import { readFileBytes, existsSync } from "std:fs";
+import {
+  wgpuTextureCreate,
+  wgpuTextureDestroy,
+  wgpuTextureClear,
+  wgpuTextureSetPixel,
+  wgpuTextureUpload,
+  wgpuTextureReadRgba,
+  wgpuDrawCircle,
+  wgpuDrawRect,
+} from "eris-wgpu";
+import { Color, colorFromHex, colorFromRGBA255, floorInt, roundInt, clampInt } from "./math.ers";
+import { decodePngRgba, writePngRgba } from "./png.ers";
+
+export class Frame {
+  name: string = "__BASE";
+  cutX: int = 0;
+  cutY: int = 0;
+  cutWidth: int = 1;
+  cutHeight: int = 1;
+  width: int = 1;
+  height: int = 1;
+  pivotX: float64 = 0.5;
+  pivotY: float64 = 0.5;
+  u0: float64 = 0.0;
+  v0: float64 = 0.0;
+  u1: float64 = 1.0;
+  v1: float64 = 1.0;
+
+  constructor(
+    name: string,
+    texW: int, texH: int,
+    cutX: int, cutY: int, cutW: int, cutH: int
+  ) {
+    this.name = name;
+    this.cutX = cutX;
+    this.cutY = cutY;
+    this.cutWidth = cutW > 0 ? cutW : 1;
+    this.cutHeight = cutH > 0 ? cutH : 1;
+    this.width = this.cutWidth;
+    this.height = this.cutHeight;
+    const tw = texW > 0 ? texW * 1.0 : 1.0;
+    const th = texH > 0 ? texH * 1.0 : 1.0;
+    this.u0 = (cutX * 1.0) / tw;
+    this.v0 = (cutY * 1.0) / th;
+    this.u1 = ((cutX + this.cutWidth) * 1.0) / tw;
+    this.v1 = ((cutY + this.cutHeight) * 1.0) / th;
+  }
+}
+
+export class Texture {
+  key: string = "";
+  gpuId: int = -1;
+  width: int = 0;
+  height: int = 0;
+  frames: Map<string, Frame> = new Map<string, Frame>();
+  frameOrder: string[] = [];
+  disposed: bool = false;
+
+  constructor(key: string, gpuId: int, width: int, height: int) {
+    this.key = key;
+    this.gpuId = gpuId;
+    this.width = width;
+    this.height = height;
+    const base = new Frame("__BASE", width, height, 0, 0, width, height);
+    this.frames.set("__BASE", base);
+    this.frameOrder.push("__BASE");
+  }
+
+  addFrame(name: string, cutX: int, cutY: int, cutW: int, cutH: int): Frame {
+    const f = new Frame(name, this.width, this.height, cutX, cutY, cutW, cutH);
+    if (!this.frames.has(name)) {
+      this.frameOrder.push(name);
+    }
+    this.frames.set(name, f);
+    return f;
+  }
+
+  addFrameWithPivot(name: string, cutX: int, cutY: int, cutW: int, cutH: int, px: float64, py: float64): Frame {
+    const f = this.addFrame(name, cutX, cutY, cutW, cutH);
+    f.pivotX = px;
+    f.pivotY = py;
+    return f;
+  }
+
+  get(name: string): Frame {
+    const found = this.frames.get(name);
+    if (found !== null) {
+      return found;
+    }
+    const base = this.frames.get("__BASE");
+    if (base !== null) {
+      return base;
+    }
+    return new Frame("__BASE", this.width, this.height, 0, 0, this.width, this.height);
+  }
+
+  has(name: string): bool {
+    return this.frames.has(name);
+  }
+
+  getFrameNames(): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < this.frameOrder.length; i++) {
+      if (this.frameOrder[i] !== "__BASE") {
+        out.push(this.frameOrder[i]);
+      }
+    }
+    return out;
+  }
+
+  addSpriteSheetFrames(frameW: int, frameH: int, margin: int, spacing: int): int {
+    if (frameW <= 0 || frameH <= 0) { return 0; }
+    let idx = 0;
+    let y = margin;
+    while (y + frameH <= this.height) {
+      let x = margin;
+      while (x + frameW <= this.width) {
+        this.addFrame(`${idx}`, x, y, frameW, frameH);
+        idx += 1;
+        x = x + frameW + spacing;
+      }
+      y = y + frameH + spacing;
+    }
+    return idx;
+  }
+
+  clear(r: float64, g: float64, b: float64, a: float64): Texture {
+    if (!this.disposed) {
+      wgpuTextureClear(this.gpuId, r, g, b, a);
+    }
+    return this;
+  }
+
+  setPixel(x: int, y: int, r: int, g: int, b: int, a: int): Texture {
+    if (!this.disposed) {
+      wgpuTextureSetPixel(this.gpuId, x, y, r, g, b, a);
+    }
+    return this;
+  }
+
+  upload(): Texture {
+    if (!this.disposed) {
+      wgpuTextureUpload(this.gpuId);
+    }
+    return this;
+  }
+
+  savePng(path: string): void {
+    if (this.disposed) { return; }
+    const rgba = wgpuTextureReadRgba(this.gpuId);
+    writePngRgba(path, this.width, this.height, rgba);
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    if (this.gpuId > 0) {
+      wgpuTextureDestroy(this.gpuId);
+    }
+    this.gpuId = -1;
+    this.disposed = true;
+  }
+}
+
+function parseIntSimple(s: string): int {
+  const t = s.trim();
+  if (t.length === 0) { return 0; }
+  let i = 0;
+  let neg = false;
+  if ((t.codePointAt(0) ?? 0) === 45) {
+    neg = true;
+    i = 1;
+  }
+  let val = 0;
+  while (i < t.length) {
+    const cp = t.codePointAt(i) ?? 0;
+    if (cp >= 48 && cp <= 57) {
+      val = val * 10 + (cp - 48);
+    } else {
+      break;
+    }
+    i += 1;
+  }
+  return neg ? -val : val;
+}
+
+function parseFloatSimple(s: string): float64 {
+  const t = s.trim();
+  if (t.length === 0) { return 0.0; }
+  let i = 0;
+  let neg = false;
+  if ((t.codePointAt(0) ?? 0) === 45) {
+    neg = true;
+    i = 1;
+  }
+  let intPart = 0.0;
+  while (i < t.length) {
+    const cp = t.codePointAt(i) ?? 0;
+    if (cp >= 48 && cp <= 57) {
+      intPart = intPart * 10.0 + ((cp - 48) * 1.0);
+    } else {
+      break;
+    }
+    i += 1;
+  }
+  let fracPart = 0.0;
+  let scale = 0.1;
+  if (i < t.length && (t.codePointAt(i) ?? 0) === 46) {
+    i += 1;
+    while (i < t.length) {
+      const cp = t.codePointAt(i) ?? 0;
+      if (cp >= 48 && cp <= 57) {
+        fracPart = fracPart + ((cp - 48) * 1.0) * scale;
+        scale = scale * 0.1;
+      } else {
+        break;
+      }
+      i += 1;
+    }
+  }
+  const out = intPart + fracPart;
+  return neg ? -out : out;
+}
+
+function splitTokens(line: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  for (let i = 0; i < line.length; i++) {
+    const cp = line.codePointAt(i) ?? 0;
+    if (cp === 32 || cp === 9 || cp === 44) {
+      if (cur.length > 0) {
+        out.push(cur);
+        cur = "";
+      }
+    } else {
+      cur = cur + line.slice(i, i + 1);
+    }
+  }
+  if (cur.length > 0) {
+    out.push(cur);
+  }
+  return out;
+}
+
+// Phaser 4 Compact Texture (PCT) Atlas parser.
+// Accepts lines like:
+//   # comment
+//   frame_name x y w h [pivotX pivotY]
+// Or Phaser 4 PCT header lines (PCT, size:, etc.) which are safely skipped.
+export function parsePctAtlas(tex: Texture, pctText: string): int {
+  let added = 0;
+  let start = 0;
+  const n = pctText.length;
+  while (start < n) {
+    let end = start;
+    while (end < n && (pctText.codePointAt(end) ?? 0) !== 10) {
+      end += 1;
+    }
+    const raw = pctText.slice(start, end).trim();
+    start = end + 1;
+    if (raw.length === 0) { continue; }
+    const first = raw.codePointAt(0) ?? 0;
+    if (first === 35 || first === 47) { continue; } // '#' or '/'
+    if (raw.startsWith("PCT") || raw.startsWith("size:") || raw.startsWith("format:")) {
+      continue;
+    }
+    const tok = splitTokens(raw);
+    if (tok.length >= 5) {
+      const name = tok[0];
+      const cx = parseIntSimple(tok[1]);
+      const cy = parseIntSimple(tok[2]);
+      const cw = parseIntSimple(tok[3]);
+      const ch = parseIntSimple(tok[4]);
+      if (cw > 0 && ch > 0) {
+        if (tok.length >= 7) {
+          const px = parseFloatSimple(tok[5]);
+          const py = parseFloatSimple(tok[6]);
+          tex.addFrameWithPivot(name, cx, cy, cw, ch, px, py);
+        } else {
+          tex.addFrame(name, cx, cy, cw, ch);
+        }
+        added += 1;
+      }
+    }
+  }
+  return added;
+}
+
+export class TextureManager {
+  textures: Map<string, Texture> = new Map<string, Texture>();
+  keys: string[] = [];
+
+  constructor() {
+    this.ensureBuiltins();
+  }
+
+  ensureBuiltins(): void {
+    if (!this.textures.has("__WHITE")) {
+      const id = wgpuTextureCreate(1, 1);
+      wgpuTextureSetPixel(id, 0, 0, 255, 255, 255, 255);
+      wgpuTextureUpload(id);
+      this.register("__WHITE", new Texture("__WHITE", id, 1, 1));
+    }
+    if (!this.textures.has("__DEFAULT")) {
+      const size = 32;
+      const id = wgpuTextureCreate(size, size);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const odd = (((x >> 3) + (y >> 3)) & 1) === 1;
+          if (odd) {
+            wgpuTextureSetPixel(id, x, y, 255, 0, 255, 255);
+          } else {
+            wgpuTextureSetPixel(id, x, y, 24, 24, 32, 255);
+          }
+        }
+      }
+      wgpuTextureUpload(id);
+      this.register("__DEFAULT", new Texture("__DEFAULT", id, size, size));
+    }
+  }
+
+  register(key: string, tex: Texture): Texture {
+    if (!this.textures.has(key)) {
+      this.keys.push(key);
+    }
+    this.textures.set(key, tex);
+    return tex;
+  }
+
+  createCanvas(key: string, width: int, height: int): Texture {
+    const w = width > 0 ? width : 1;
+    const h = height > 0 ? height : 1;
+    const id = wgpuTextureCreate(w, h);
+    wgpuTextureClear(id, 0.0, 0.0, 0.0, 0.0);
+    return this.register(key, new Texture(key, id, w, h));
+  }
+
+  createSolidTexture(key: string, width: int, height: int, color: Color): Texture {
+    const t = this.createCanvas(key, width, height);
+    t.clear(color.r, color.g, color.b, color.a);
+    return t;
+  }
+
+  createSolidHex(key: string, width: int, height: int, hex: int): Texture {
+    return this.createSolidTexture(key, width, height, colorFromHex(hex));
+  }
+
+  createCircleTexture(key: string, radius: int, fill: Color, stroke: Color, strokeW: float64): Texture {
+    const pad = strokeW > 0.0 ? roundInt(strokeW) + 2 : 2;
+    const d = (radius + pad) * 2;
+    const t = this.createCanvas(key, d, d);
+    const c = (d * 1.0) * 0.5;
+    wgpuDrawCircle(t.gpuId, c, c, radius * 1.0, fill.r, fill.g, fill.b, fill.a, 0.0);
+    if (strokeW > 0.0) {
+      wgpuDrawCircle(t.gpuId, c, c, radius * 1.0, stroke.r, stroke.g, stroke.b, stroke.a, strokeW);
+    }
+    return t;
+  }
+
+  createRoundedRectTexture(key: string, w: int, h: int, radius: float64, fill: Color, stroke: Color, strokeW: float64): Texture {
+    const t = this.createCanvas(key, w, h);
+    wgpuDrawRect(
+      t.gpuId, 0.0, 0.0, w * 1.0, h * 1.0,
+      fill.r, fill.g, fill.b, fill.a,
+      radius, strokeW,
+      stroke.r, stroke.g, stroke.b, stroke.a
+    );
+    return t;
+  }
+
+  createStarTexture(key: string, size: int, points: int, fill: Color): Texture {
+    const s = size > 4 ? size : 16;
+    const t = this.createCanvas(key, s, s);
+    const cx = (s * 1.0) * 0.5;
+    const cy = (s * 1.0) * 0.5;
+    const outerR = cx * 0.92;
+    const innerR = outerR * 0.42;
+    const n = points >= 3 ? points : 5;
+    const ri = clampInt(roundInt(fill.r * 255.0), 0, 255);
+    const gi = clampInt(roundInt(fill.g * 255.0), 0, 255);
+    const bi = clampInt(roundInt(fill.b * 255.0), 0, 255);
+    const ai = clampInt(roundInt(fill.a * 255.0), 0, 255);
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        const dx = (x * 1.0 + 0.5) - cx;
+        const dy = (y * 1.0 + 0.5) - cy;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        let ang = Math.atan2(dy, dx) + 1.5707963267948966;
+        if (ang < 0.0) { ang = ang + 6.283185307179586; }
+        const sector = 6.283185307179586 / (n * 1.0);
+        const k = floorInt(ang / sector);
+        const local = (ang - (k * 1.0) * sector) / sector;
+        const tri = local < 0.5 ? (1.0 - local * 2.0) : ((local - 0.5) * 2.0);
+        const edge = innerR + (outerR - innerR) * tri;
+        if (dist <= edge) {
+          t.setPixel(x, y, ri, gi, bi, ai);
+        }
+      }
+    }
+    t.upload();
+    return t;
+  }
+
+  createTilesetTexture(
+    key: string,
+    tileSize: int,
+    tileCount: int,
+    drawTile: (tex: Texture, tileIdx: int, ox: int, oy: int, size: int) => void
+  ): Texture {
+    const cnt = tileCount > 0 ? tileCount : 1;
+    const t = this.createCanvas(key, tileSize * cnt, tileSize);
+    for (let i = 0; i < cnt; i++) {
+      drawTile(t, i, i * tileSize, 0, tileSize);
+      t.addFrame(`${i}`, i * tileSize, 0, tileSize, tileSize);
+    }
+    t.upload();
+    return t;
+  }
+
+  loadPng(key: string, path: string): Texture {
+    if (!existsSync(path)) {
+      throw new Error(`TextureManager.loadPng: file not found: ${path}`);
+    }
+    const bytes = readFileBytes(path);
+    const decoded = decodePngRgba(bytes);
+    const w = decoded[0];
+    const h = decoded[1];
+    const rgba = decoded[2];
+    const id = wgpuTextureCreate(w, h);
+    let p = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        wgpuTextureSetPixel(
+          id, x, y,
+          rgba[p] + 0,
+          rgba[p + 1] + 0,
+          rgba[p + 2] + 0,
+          rgba[p + 3] + 0
+        );
+        p += 4;
+      }
+    }
+    wgpuTextureUpload(id);
+    return this.register(key, new Texture(key, id, w, h));
+  }
+
+  addAtlasPct(key: string, tex: Texture, pctText: string): Texture {
+    parsePctAtlas(tex, pctText);
+    return this.register(key, tex);
+  }
+
+  addSpriteSheet(key: string, tex: Texture, frameW: int, frameH: int, margin: int, spacing: int): Texture {
+    tex.addSpriteSheetFrames(frameW, frameH, margin, spacing);
+    return this.register(key, tex);
+  }
+
+  exists(key: string): bool {
+    return this.textures.has(key);
+  }
+
+  get(key: string): Texture {
+    const found = this.textures.get(key);
+    if (found !== null) {
+      return found;
+    }
+    this.ensureBuiltins();
+    const def = this.textures.get("__DEFAULT");
+    if (def !== null) {
+      return def;
+    }
+    return this.createSolidTexture("__DEFAULT", 16, 16, colorFromRGBA255(255, 0, 255, 255));
+  }
+
+  remove(key: string): void {
+    const t = this.textures.get(key);
+    if (t !== null) {
+      t.dispose();
+      this.textures.delete(key);
+    }
+  }
+
+  destroyAll(): void {
+    for (let i = 0; i < this.keys.length; i++) {
+      const t = this.textures.get(this.keys[i]);
+      if (t !== null) {
+        t.dispose();
+      }
+    }
+    this.textures = new Map<string, Texture>();
+    this.keys = [];
+  }
+}

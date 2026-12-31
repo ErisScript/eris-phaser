@@ -1,0 +1,98 @@
+// eris-phaser/src/tilemap.ers — Phaser 4 Tilemap, Tileset, and TilemapGPULayer builder.
+
+import { floorInt } from "./math.ers";
+import { TilemapGpuData, GameObject, GameObjectFactory } from "./gameobjects.ers";
+
+export class Tileset {
+  name: string = "";
+  textureKey: string = "";
+  tileWidth: int = 32;
+  tileHeight: int = 32;
+  tileCount: int = 1;
+
+  constructor(name: string, textureKey: string, tileWidth: int, tileHeight: int, tileCount: int) {
+    this.name = name;
+    this.textureKey = textureKey;
+    this.tileWidth = tileWidth;
+    this.tileHeight = tileHeight;
+    this.tileCount = tileCount > 0 ? tileCount : 1;
+  }
+}
+
+export class Tilemap {
+  width: int = 0;
+  height: int = 0;
+  tileWidth: int = 32;
+  tileHeight: int = 32;
+  data: int[] = []; // row-major: 0 = empty, 1..N = tileset tile index + 1
+  solidIds: int[] = [];
+
+  constructor(width: int, height: int, tileWidth: int, tileHeight: int, data: int[]) {
+    this.width = width > 0 ? width : 1;
+    this.height = height > 0 ? height : 1;
+    this.tileWidth = tileWidth > 0 ? tileWidth : 16;
+    this.tileHeight = tileHeight > 0 ? tileHeight : 16;
+    this.data = data;
+  }
+
+  getTileAt(col: int, row: int): int {
+    if (col < 0 || row < 0 || col >= this.width || row >= this.height) { return 0; }
+    const idx = row * this.width + col;
+    return idx < this.data.length ? this.data[idx] : 0;
+  }
+
+  putTileAt(rawId: int, col: int, row: int): void {
+    if (col < 0 || row < 0 || col >= this.width || row >= this.height) { return; }
+    const idx = row * this.width + col;
+    if (idx < this.data.length) {
+      this.data[idx] = rawId;
+    }
+  }
+
+  getTileAtWorldXY(wx: float64, wy: float64): int {
+    const col = floorInt(wx / (this.tileWidth * 1.0));
+    const row = floorInt(wy / (this.tileHeight * 1.0));
+    return this.getTileAt(col, row);
+  }
+
+  setCollision(tileIds: int[]): Tilemap {
+    this.solidIds = tileIds;
+    return this;
+  }
+
+  setCollisionBetween(startId: int, endId: int): Tilemap {
+    const out: int[] = [];
+    for (let i = startId; i <= endId; i++) {
+      out.push(i);
+    }
+    this.solidIds = out;
+    return this;
+  }
+
+  // Creates a Phaser 4 single-quad GPU Tilemap Layer (1 draw call regardless of map size!)
+  createGPULayer(factory: GameObjectFactory, tileset: Tileset, x: float64, y: float64): GameObject {
+    const copy: int[] = [];
+    for (let i = 0; i < this.data.length; i++) {
+      copy.push(this.data[i]);
+    }
+    const gpuData = new TilemapGpuData(
+      this.width, this.height,
+      this.tileWidth, this.tileHeight,
+      tileset.textureKey, tileset.tileCount,
+      copy
+    );
+    return factory.tilemapGPULayer(gpuData, x, y);
+  }
+}
+
+export function createTilemapFrom2D(rows: int[][], tileWidth: int, tileHeight: int): Tilemap {
+  const h = rows.length;
+  const w = h > 0 ? rows[0].length : 0;
+  const flat: int[] = [];
+  for (let r = 0; r < h; r++) {
+    for (let c = 0; c < w; c++) {
+      flat.push(c < rows[r].length ? rows[r][c] : 0);
+    }
+  }
+  return new Tilemap(w, h, tileWidth, tileHeight, flat);
+}

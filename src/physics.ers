@@ -1,0 +1,423 @@
+// eris-phaser/src/physics.ers — Phaser 4 Arcade Physics World, Colliders, Overlaps, Tilemap collision.
+
+import { clamp, intersectsRectRect, floorInt } from "./math.ers";
+import { ArcadeBody, GameObject, Group, GameObjectFactory } from "./gameobjects.ers";
+
+export class ArcadeCollider {
+  a: GameObject? = null;
+  b: GameObject? = null;
+  groupA: Group? = null;
+  groupB: Group? = null;
+  overlapOnly: bool = false;
+  active: bool = true;
+  callback: ((objA: GameObject, objB: GameObject) => void)? = null;
+
+  constructor(overlapOnly: bool, cb: ((objA: GameObject, objB: GameObject) => void)?) {
+    this.overlapOnly = overlapOnly;
+    this.callback = cb;
+  }
+}
+
+export class ArcadeWorld {
+  gravityX: float64 = 0.0;
+  gravityY: float64 = 0.0;
+  boundsX: float64 = 0.0;
+  boundsY: float64 = 0.0;
+  boundsWidth: float64 = 800.0;
+  boundsHeight: float64 = 600.0;
+  bodies: GameObject[] = [];
+  colliders: ArcadeCollider[] = [];
+
+  constructor(width: float64, height: float64, gravityY: float64) {
+    this.boundsWidth = width;
+    this.boundsHeight = height;
+    this.gravityY = gravityY;
+  }
+
+  setBounds(x: float64, y: float64, w: float64, h: float64): ArcadeWorld {
+    this.boundsX = x;
+    this.boundsY = y;
+    this.boundsWidth = w;
+    this.boundsHeight = h;
+    return this;
+  }
+
+  setGravity(gx: float64, gy: float64): ArcadeWorld {
+    this.gravityX = gx;
+    this.gravityY = gy;
+    return this;
+  }
+
+  enable(obj: GameObject, isStatic: bool): GameObject {
+    if (obj.body === null) {
+      const b = new ArcadeBody(obj.displayWidth(), obj.displayHeight(), isStatic);
+      obj.body = b;
+      this.bodies.push(obj);
+    }
+    return obj;
+  }
+
+  disable(obj: GameObject): void {
+    obj.body = null;
+    const kept: GameObject[] = [];
+    for (let i = 0; i < this.bodies.length; i++) {
+      if (this.bodies[i] !== obj) {
+        kept.push(this.bodies[i]);
+      }
+    }
+    this.bodies = kept;
+  }
+
+  bodyLeft(obj: GameObject, b: ArcadeBody): float64 {
+    return obj.x - b.width * obj.originX + b.offsetX;
+  }
+
+  bodyTop(obj: GameObject, b: ArcadeBody): float64 {
+    return obj.y - b.height * obj.originY + b.offsetY;
+  }
+
+  overlap(a: GameObject, b: GameObject): bool {
+    const ba = a.body;
+    const bb = b.body;
+    if (ba === null || bb === null) { return false; }
+    if (!ba.enable || !bb.enable || !a.active || !b.active) { return false; }
+    return intersectsRectRect(
+      this.bodyLeft(a, ba), this.bodyTop(a, ba), ba.width, ba.height,
+      this.bodyLeft(b, bb), this.bodyTop(b, bb), bb.width, bb.height
+    );
+  }
+
+  collide(a: GameObject, b: GameObject): bool {
+    if (a === b) { return false; }
+    const baRaw = a.body;
+    const bbRaw = b.body;
+    if (baRaw === null || bbRaw === null) { return false; }
+    const ba: ArcadeBody = baRaw;
+    const bb: ArcadeBody = bbRaw;
+    if (!ba.enable || !bb.enable || !a.active || !b.active) { return false; }
+
+    const al = this.bodyLeft(a, ba);
+    const at = this.bodyTop(a, ba);
+    const bl = this.bodyLeft(b, bb);
+    const bt = this.bodyTop(b, bb);
+
+    if (!intersectsRectRect(al, at, ba.width, ba.height, bl, bt, bb.width, bb.height)) {
+      return false;
+    }
+
+    const overlapX1 = (al + ba.width) - bl;
+    const overlapX2 = (bl + bb.width) - al;
+    const overlapY1 = (at + ba.height) - bt;
+    const overlapY2 = (bt + bb.height) - at;
+    const minX = overlapX1 < overlapX2 ? overlapX1 : overlapX2;
+    const minY = overlapY1 < overlapY2 ? overlapY1 : overlapY2;
+
+    const va = ba.velocity;
+    const vb = bb.velocity;
+
+    if (minX < minY) {
+      const sep = overlapX1 < overlapX2 ? -overlapX1 : overlapX2;
+      if (ba.immovable && !bb.immovable) {
+        b.x = b.x - sep;
+        if (sep < 0.0) {
+          ba.touchingRight = true; bb.touchingLeft = true;
+          vb.x = Math.abs(vb.x) * bb.bounce.x;
+        } else {
+          ba.touchingLeft = true; bb.touchingRight = true;
+          vb.x = -Math.abs(vb.x) * bb.bounce.x;
+        }
+      } else if (!ba.immovable && bb.immovable) {
+        a.x = a.x + sep;
+        if (sep < 0.0) {
+          ba.touchingRight = true; bb.touchingLeft = true;
+          va.x = -Math.abs(va.x) * ba.bounce.x;
+        } else {
+          ba.touchingLeft = true; bb.touchingRight = true;
+          va.x = Math.abs(va.x) * ba.bounce.x;
+        }
+      } else if (!ba.immovable && !bb.immovable) {
+        a.x = a.x + sep * 0.5;
+        b.x = b.x - sep * 0.5;
+        const avg = (va.x + vb.x) * 0.5;
+        va.x = avg;
+        vb.x = avg;
+        if (sep < 0.0) { ba.touchingRight = true; bb.touchingLeft = true; }
+        else { ba.touchingLeft = true; bb.touchingRight = true; }
+      }
+    } else {
+      const sep = overlapY1 < overlapY2 ? -overlapY1 : overlapY2;
+      if (ba.immovable && !bb.immovable) {
+        b.y = b.y - sep;
+        if (sep < 0.0) {
+          ba.touchingDown = true; bb.touchingUp = true;
+          vb.y = Math.abs(vb.y) * bb.bounce.y;
+        } else {
+          ba.touchingUp = true; bb.touchingDown = true;
+          vb.y = -Math.abs(vb.y) * bb.bounce.y;
+        }
+      } else if (!ba.immovable && bb.immovable) {
+        a.y = a.y + sep;
+        if (sep < 0.0) {
+          ba.touchingDown = true; bb.touchingUp = true;
+          va.y = -Math.abs(va.y) * ba.bounce.y;
+        } else {
+          ba.touchingUp = true; bb.touchingDown = true;
+          va.y = Math.abs(va.y) * ba.bounce.y;
+        }
+      } else if (!ba.immovable && !bb.immovable) {
+        a.y = a.y + sep * 0.5;
+        b.y = b.y - sep * 0.5;
+        const avg = (va.y + vb.y) * 0.5;
+        va.y = avg;
+        vb.y = avg;
+        if (sep < 0.0) { ba.touchingDown = true; bb.touchingUp = true; }
+        else { ba.touchingUp = true; bb.touchingDown = true; }
+      }
+    }
+    return true;
+  }
+
+  collideWithTilemapLayer(obj: GameObject, mapObj: GameObject, solidIds: int[]): bool {
+    const bRaw = obj.body;
+    const tg = mapObj.tilemapGpu;
+    if (bRaw === null || tg === null) { return false; }
+    const b: ArcadeBody = bRaw;
+    if (b.isStatic || !b.enable) { return false; }
+
+    let hitAny = false;
+    const tw = tg.tileWidth * 1.0;
+    const th = tg.tileHeight * 1.0;
+    const bl = this.bodyLeft(obj, b);
+    const bt = this.bodyTop(obj, b);
+    const minCol = floorInt((bl - mapObj.x) / tw);
+    const maxCol = floorInt((bl + b.width - 0.01 - mapObj.x) / tw);
+    const minRow = floorInt((bt - mapObj.y) / th);
+    const maxRow = floorInt((bt + b.height - 0.01 - mapObj.y) / th);
+
+    for (let r = minRow; r <= maxRow; r++) {
+      if (r < 0 || r >= tg.mapHeight) { continue; }
+      for (let c = minCol; c <= maxCol; c++) {
+        if (c < 0 || c >= tg.mapWidth) { continue; }
+        const tid = tg.tiles[r * tg.mapWidth + c];
+        if (tid <= 0) { continue; }
+        let isSolid = solidIds.length === 0;
+        for (let k = 0; k < solidIds.length; k++) {
+          if (solidIds[k] === tid) { isSolid = true; break; }
+        }
+        if (!isSolid) { continue; }
+
+        const tx = mapObj.x + (c * 1.0) * tw;
+        const ty = mapObj.y + (r * 1.0) * th;
+        const cl = this.bodyLeft(obj, b);
+        const ct = this.bodyTop(obj, b);
+        if (!intersectsRectRect(cl, ct, b.width, b.height, tx, ty, tw, th)) { continue; }
+
+        const ox1 = (cl + b.width) - tx;
+        const ox2 = (tx + tw) - cl;
+        const oy1 = (ct + b.height) - ty;
+        const oy2 = (ty + th) - ct;
+        const mx = ox1 < ox2 ? ox1 : ox2;
+        const my = oy1 < oy2 ? oy1 : oy2;
+        const bv = b.velocity;
+        if (mx < my) {
+          if (ox1 < ox2) {
+            obj.x = obj.x - ox1;
+            b.blockedRight = true;
+            if (bv.x > 0.0) { bv.x = -bv.x * b.bounce.x; }
+          } else {
+            obj.x = obj.x + ox2;
+            b.blockedLeft = true;
+            if (bv.x < 0.0) { bv.x = -bv.x * b.bounce.x; }
+          }
+        } else {
+          if (oy1 < oy2) {
+            obj.y = obj.y - oy1;
+            b.blockedDown = true;
+            if (bv.y > 0.0) { bv.y = -bv.y * b.bounce.y; }
+          } else {
+            obj.y = obj.y + oy2;
+            b.blockedUp = true;
+            if (bv.y < 0.0) { bv.y = -bv.y * b.bounce.y; }
+          }
+        }
+        hitAny = true;
+      }
+    }
+    return hitAny;
+  }
+
+  addCollider(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+    const col = new ArcadeCollider(false, cb);
+    col.a = a; col.b = b;
+    this.colliders.push(col);
+    return col;
+  }
+
+  addOverlap(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+    const col = new ArcadeCollider(true, cb);
+    col.a = a; col.b = b;
+    this.colliders.push(col);
+    return col;
+  }
+
+  addGroupCollider(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+    const col = new ArcadeCollider(false, cb);
+    col.a = a; col.groupB = grp;
+    this.colliders.push(col);
+    return col;
+  }
+
+  addGroupOverlap(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+    const col = new ArcadeCollider(true, cb);
+    col.a = a; col.groupB = grp;
+    this.colliders.push(col);
+    return col;
+  }
+
+  step(deltaSec: float64): void {
+    // Integrate dynamic bodies
+    for (let i = 0; i < this.bodies.length; i++) {
+      const obj = this.bodies[i];
+      const bRaw = obj.body;
+      if (bRaw === null) { continue; }
+      const b: ArcadeBody = bRaw;
+      if (!b.enable || !obj.active) { continue; }
+      b.resetFlags();
+      if (b.isStatic) { continue; }
+
+      const bv = b.velocity;
+      let ax = b.acceleration.x;
+      let ay = b.acceleration.y;
+      if (b.allowGravity) {
+        ax = ax + this.gravityX + b.gravity.x;
+        ay = ay + this.gravityY + b.gravity.y;
+      }
+
+      bv.x = bv.x + ax * deltaSec;
+      bv.y = bv.y + ay * deltaSec;
+
+      if (b.acceleration.x === 0.0 && b.drag.x > 0.0) {
+        const drop = b.drag.x * deltaSec;
+        if (Math.abs(bv.x) <= drop) { bv.x = 0.0; }
+        else { bv.x = bv.x + (bv.x > 0.0 ? -drop : drop); }
+      }
+      if (b.acceleration.y === 0.0 && b.drag.y > 0.0) {
+        const drop = b.drag.y * deltaSec;
+        if (Math.abs(bv.y) <= drop) { bv.y = 0.0; }
+        else { bv.y = bv.y + (bv.y > 0.0 ? -drop : drop); }
+      }
+
+      bv.x = clamp(bv.x, -b.maxVelocity.x, b.maxVelocity.x);
+      bv.y = clamp(bv.y, -b.maxVelocity.y, b.maxVelocity.y);
+
+      obj.x = obj.x + bv.x * deltaSec;
+      obj.y = obj.y + bv.y * deltaSec;
+
+      if (b.collideWorldBounds) {
+        const left = this.bodyLeft(obj, b);
+        const top = this.bodyTop(obj, b);
+        if (left < this.boundsX) {
+          obj.x = obj.x + (this.boundsX - left);
+          bv.x = Math.abs(bv.x) * b.bounce.x;
+          b.blockedLeft = true;
+        } else if (left + b.width > this.boundsX + this.boundsWidth) {
+          obj.x = obj.x - ((left + b.width) - (this.boundsX + this.boundsWidth));
+          bv.x = -Math.abs(bv.x) * b.bounce.x;
+          b.blockedRight = true;
+        }
+        if (top < this.boundsY) {
+          obj.y = obj.y + (this.boundsY - top);
+          bv.y = Math.abs(bv.y) * b.bounce.y;
+          b.blockedUp = true;
+        } else if (top + b.height > this.boundsY + this.boundsHeight) {
+          obj.y = obj.y - ((top + b.height) - (this.boundsY + this.boundsHeight));
+          bv.y = -Math.abs(bv.y) * b.bounce.y;
+          b.blockedDown = true;
+        }
+      }
+    }
+
+    // Resolve registered colliders/overlaps
+    for (let i = 0; i < this.colliders.length; i++) {
+      const col = this.colliders[i];
+      if (!col.active) { continue; }
+      const oa = col.a;
+      const ob = col.b;
+      const gb = col.groupB;
+      if (oa !== null && ob !== null) {
+        const hit = col.overlapOnly ? this.overlap(oa, ob) : this.collide(oa, ob);
+        if (hit) {
+          const cb = col.callback;
+          if (cb !== null) { cb(oa, ob); }
+        }
+      } else if (oa !== null && gb !== null) {
+        const list = gb.children;
+        for (let j = 0; j < list.length; j++) {
+          const item = list[j];
+          const hit = col.overlapOnly ? this.overlap(oa, item) : this.collide(oa, item);
+          if (hit) {
+            const cb = col.callback;
+            if (cb !== null) { cb(oa, item); }
+          }
+        }
+      }
+    }
+  }
+}
+
+export class ArcadeFactory {
+  world: ArcadeWorld;
+  addFactory: GameObjectFactory;
+
+  constructor(world: ArcadeWorld, addFactory: GameObjectFactory) {
+    this.world = world;
+    this.addFactory = addFactory;
+  }
+
+  existing(obj: GameObject, isStatic: bool): GameObject {
+    return this.world.enable(obj, isStatic);
+  }
+
+  sprite(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+    const obj = this.addFactory.sprite(x, y, textureKey, frame);
+    return this.world.enable(obj, false);
+  }
+
+  image(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+    const obj = this.addFactory.image(x, y, textureKey, frame);
+    return this.world.enable(obj, false);
+  }
+
+  staticImage(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+    const obj = this.addFactory.image(x, y, textureKey, frame);
+    return this.world.enable(obj, true);
+  }
+
+  group(): Group {
+    return new Group();
+  }
+
+  staticGroup(): Group {
+    return new Group();
+  }
+
+  collider(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+    return this.world.addCollider(a, b, cb);
+  }
+
+  overlap(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+    return this.world.addOverlap(a, b, cb);
+  }
+}
+
+export class ArcadePhysicsPlugin {
+  world: ArcadeWorld;
+  add: ArcadeFactory;
+
+  constructor(width: float64, height: float64, gravityY: float64, addFactory: GameObjectFactory) {
+    this.world = new ArcadeWorld(width, height, gravityY);
+    this.add = new ArcadeFactory(this.world, addFactory);
+  }
+}
+
+export { ArcadeBody } from "./gameobjects.ers";

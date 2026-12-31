@@ -1,0 +1,318 @@
+// eris-phaser/src/cameras.ers — Phaser 4 Camera & CameraManager with effects, follow, and filters.
+
+import { Color, Vector2, clamp, clamp01, linear, colorFromHex } from "./math.ers";
+import { FilterList } from "./render_nodes.ers";
+import { GameObject } from "./gameobjects.ers";
+
+export class Camera {
+  name: string = "";
+  x: float64 = 0.0;
+  y: float64 = 0.0;
+  width: float64 = 800.0;
+  height: float64 = 600.0;
+  scrollX: float64 = 0.0;
+  scrollY: float64 = 0.0;
+  zoom: float64 = 1.0;
+  rotation: float64 = 0.0;
+  alpha: float64 = 1.0;
+  visible: bool = true;
+  roundPixels: bool = false;
+  backgroundColor: Color = colorFromHex(0x0b0f19);
+  transparent: bool = false;
+
+  // World bounds
+  useBounds: bool = false;
+  boundX: float64 = 0.0;
+  boundY: float64 = 0.0;
+  boundW: float64 = 800.0;
+  boundH: float64 = 600.0;
+
+  // Follow target
+  followTarget: GameObject? = null;
+  followLerpX: float64 = 1.0;
+  followLerpY: float64 = 1.0;
+
+  // Effects: fade, flash, shake
+  fadeActive: bool = false;
+  fadeInMode: bool = true;
+  fadeTimerMs: float64 = 0.0;
+  fadeDurationMs: float64 = 500.0;
+  fadeColor: Color = new Color(0.0, 0.0, 0.0, 1.0);
+  fadeAlpha: float64 = 0.0;
+
+  flashActive: bool = false;
+  flashTimerMs: float64 = 0.0;
+  flashDurationMs: float64 = 250.0;
+  flashColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
+  flashAlpha: float64 = 0.0;
+
+  shakeActive: bool = false;
+  shakeTimerMs: float64 = 0.0;
+  shakeDurationMs: float64 = 200.0;
+  shakeIntensity: float64 = 0.01;
+  shakeOffsetX: float64 = 0.0;
+  shakeOffsetY: float64 = 0.0;
+  shakeSeed: int = 424242;
+
+  // Pan & ZoomTo
+  panActive: bool = false;
+  panTimerMs: float64 = 0.0;
+  panDurationMs: float64 = 500.0;
+  panStartX: float64 = 0.0;
+  panStartY: float64 = 0.0;
+  panTargetX: float64 = 0.0;
+  panTargetY: float64 = 0.0;
+
+  zoomActive: bool = false;
+  zoomTimerMs: float64 = 0.0;
+  zoomDurationMs: float64 = 500.0;
+  zoomStart: float64 = 1.0;
+  zoomTarget: float64 = 1.0;
+
+  // Phaser 4 unified camera filter list
+  filters: FilterList = new FilterList();
+
+  constructor(x: float64, y: float64, width: float64, height: float64) {
+    this.x = x;
+    this.y = y;
+    this.width = width;
+    this.height = height;
+  }
+
+  setViewport(x: float64, y: float64, w: float64, h: float64): Camera {
+    this.x = x; this.y = y; this.width = w; this.height = h;
+    return this;
+  }
+
+  setBackgroundColor(hex: int): Camera {
+    this.backgroundColor = colorFromHex(hex);
+    return this;
+  }
+
+  setScroll(sx: float64, sy: float64): Camera {
+    this.scrollX = sx;
+    this.scrollY = sy;
+    this.clampToBounds();
+    return this;
+  }
+
+  setZoom(z: float64): Camera {
+    this.zoom = z > 0.05 ? z : 0.05;
+    return this;
+  }
+
+  setRotation(rad: float64): Camera {
+    this.rotation = rad;
+    return this;
+  }
+
+  setRoundPixels(v: bool): Camera {
+    this.roundPixels = v;
+    return this;
+  }
+
+  setBounds(x: float64, y: float64, w: float64, h: float64): Camera {
+    this.useBounds = true;
+    this.boundX = x; this.boundY = y;
+    this.boundW = w; this.boundH = h;
+    this.clampToBounds();
+    return this;
+  }
+
+  centerOn(wx: float64, wy: float64): Camera {
+    this.scrollX = wx - this.width * 0.5;
+    this.scrollY = wy - this.height * 0.5;
+    this.clampToBounds();
+    return this;
+  }
+
+  startFollow(target: GameObject, lerpX: float64, lerpY: float64): Camera {
+    this.followTarget = target;
+    this.followLerpX = clamp(lerpX, 0.01, 1.0);
+    this.followLerpY = clamp(lerpY, 0.01, 1.0);
+    return this;
+  }
+
+  stopFollow(): Camera {
+    this.followTarget = null;
+    return this;
+  }
+
+  fadeIn(durationMs: float64, hex: int): Camera {
+    this.fadeActive = true;
+    this.fadeInMode = true;
+    this.fadeTimerMs = 0.0;
+    this.fadeDurationMs = durationMs > 1.0 ? durationMs : 1.0;
+    this.fadeColor = colorFromHex(hex);
+    this.fadeAlpha = 1.0;
+    return this;
+  }
+
+  fadeOut(durationMs: float64, hex: int): Camera {
+    this.fadeActive = true;
+    this.fadeInMode = false;
+    this.fadeTimerMs = 0.0;
+    this.fadeDurationMs = durationMs > 1.0 ? durationMs : 1.0;
+    this.fadeColor = colorFromHex(hex);
+    this.fadeAlpha = 0.0;
+    return this;
+  }
+
+  flash(durationMs: float64, hex: int): Camera {
+    this.flashActive = true;
+    this.flashTimerMs = 0.0;
+    this.flashDurationMs = durationMs > 1.0 ? durationMs : 1.0;
+    this.flashColor = colorFromHex(hex);
+    this.flashAlpha = 1.0;
+    return this;
+  }
+
+  shake(durationMs: float64, intensity: float64): Camera {
+    this.shakeActive = true;
+    this.shakeTimerMs = 0.0;
+    this.shakeDurationMs = durationMs > 1.0 ? durationMs : 1.0;
+    this.shakeIntensity = intensity;
+    return this;
+  }
+
+  pan(wx: float64, wy: float64, durationMs: float64): Camera {
+    this.panActive = true;
+    this.panTimerMs = 0.0;
+    this.panDurationMs = durationMs > 1.0 ? durationMs : 1.0;
+    this.panStartX = this.scrollX;
+    this.panStartY = this.scrollY;
+    this.panTargetX = wx - this.width * 0.5;
+    this.panTargetY = wy - this.height * 0.5;
+    return this;
+  }
+
+  zoomTo(targetZoom: float64, durationMs: float64): Camera {
+    this.zoomActive = true;
+    this.zoomTimerMs = 0.0;
+    this.zoomDurationMs = durationMs > 1.0 ? durationMs : 1.0;
+    this.zoomStart = this.zoom;
+    this.zoomTarget = targetZoom > 0.05 ? targetZoom : 0.05;
+    return this;
+  }
+
+  getWorldPoint(screenX: float64, screenY: float64): Vector2 {
+    const cx = this.width * 0.5;
+    const cy = this.height * 0.5;
+    const wx = ((screenX - this.x - cx) / this.zoom) + cx + this.scrollX;
+    const wy = ((screenY - this.y - cy) / this.zoom) + cy + this.scrollY;
+    return new Vector2(wx, wy);
+  }
+
+  clampToBounds(): void {
+    if (!this.useBounds) { return; }
+    const maxSX = this.boundX + this.boundW - this.width;
+    const maxSY = this.boundY + this.boundH - this.height;
+    if (maxSX >= this.boundX) {
+      this.scrollX = clamp(this.scrollX, this.boundX, maxSX);
+    }
+    if (maxSY >= this.boundY) {
+      this.scrollY = clamp(this.scrollY, this.boundY, maxSY);
+    }
+  }
+
+  nextShakeRand(): float64 {
+    let x = this.shakeSeed & 0x7fffffff;
+    x = (x ^ ((x << 13) & 0x7fffffff)) & 0x7fffffff;
+    x = (x ^ (x >> 17)) & 0x7fffffff;
+    x = (x ^ ((x << 5) & 0x7fffffff)) & 0x7fffffff;
+    this.shakeSeed = x === 0 ? 1 : x;
+    return (((this.shakeSeed * 1.0) / 2147483648.0) * 2.0) - 1.0;
+  }
+
+  update(deltaMs: float64): void {
+    const ft = this.followTarget;
+    if (ft !== null) {
+      const targetX = ft.x - this.width * 0.5;
+      const targetY = ft.y - this.height * 0.5;
+      this.scrollX = linear(this.scrollX, targetX, this.followLerpX);
+      this.scrollY = linear(this.scrollY, targetY, this.followLerpY);
+      this.clampToBounds();
+    }
+
+    if (this.panActive) {
+      this.panTimerMs = this.panTimerMs + deltaMs;
+      const t = clamp01(this.panTimerMs / this.panDurationMs);
+      this.scrollX = linear(this.panStartX, this.panTargetX, t);
+      this.scrollY = linear(this.panStartY, this.panTargetY, t);
+      this.clampToBounds();
+      if (t >= 1.0) { this.panActive = false; }
+    }
+
+    if (this.zoomActive) {
+      this.zoomTimerMs = this.zoomTimerMs + deltaMs;
+      const t = clamp01(this.zoomTimerMs / this.zoomDurationMs);
+      this.zoom = linear(this.zoomStart, this.zoomTarget, t);
+      if (t >= 1.0) { this.zoomActive = false; }
+    }
+
+    if (this.fadeActive) {
+      this.fadeTimerMs = this.fadeTimerMs + deltaMs;
+      const t = clamp01(this.fadeTimerMs / this.fadeDurationMs);
+      this.fadeAlpha = this.fadeInMode ? (1.0 - t) : t;
+      if (t >= 1.0) { this.fadeActive = false; }
+    }
+
+    if (this.flashActive) {
+      this.flashTimerMs = this.flashTimerMs + deltaMs;
+      const t = clamp01(this.flashTimerMs / this.flashDurationMs);
+      this.flashAlpha = 1.0 - t;
+      if (t >= 1.0) {
+        this.flashActive = false;
+        this.flashAlpha = 0.0;
+      }
+    }
+
+    if (this.shakeActive) {
+      this.shakeTimerMs = this.shakeTimerMs + deltaMs;
+      if (this.shakeTimerMs >= this.shakeDurationMs) {
+        this.shakeActive = false;
+        this.shakeOffsetX = 0.0;
+        this.shakeOffsetY = 0.0;
+      } else {
+        this.shakeOffsetX = this.nextShakeRand() * this.shakeIntensity * this.width;
+        this.shakeOffsetY = this.nextShakeRand() * this.shakeIntensity * this.height;
+      }
+    }
+  }
+}
+
+export class CameraManager {
+  main: Camera;
+  cameras: Camera[] = [];
+
+  constructor(width: float64, height: float64) {
+    const m = new Camera(0.0, 0.0, width, height);
+    m.name = "main";
+    this.main = m;
+    this.cameras.push(m);
+  }
+
+  add(x: float64, y: float64, width: float64, height: float64, name: string): Camera {
+    const cam = new Camera(x, y, width, height);
+    cam.name = name;
+    this.cameras.push(cam);
+    return cam;
+  }
+
+  remove(target: Camera): void {
+    if (target === this.main) { return; }
+    const kept: Camera[] = [];
+    for (let i = 0; i < this.cameras.length; i++) {
+      if (this.cameras[i] !== target) {
+        kept.push(this.cameras[i]);
+      }
+    }
+    this.cameras = kept;
+  }
+
+  update(deltaMs: float64): void {
+    for (let i = 0; i < this.cameras.length; i++) {
+      this.cameras[i].update(deltaMs);
+    }
+  }
+}

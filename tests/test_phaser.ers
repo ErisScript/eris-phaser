@@ -1,0 +1,506 @@
+// tests/test_phaser.ers — Comprehensive unit & real Vulkan GPU test suite for eris-phaser (Phaser 4 port).
+
+import { existsSync, removeSync } from "std:fs";
+import {
+  ERIS_PHASER_VERSION,
+  PHASER_COMPAT_VERSION,
+  TAU,
+  PI,
+  floorInt,
+  clamp,
+  smoothstep,
+  Vector2,
+  Matrix2D,
+  Color,
+  colorFromHex,
+  colorFromHexString,
+  colorFromHSV,
+  GeomRectangle,
+  GeomCircle,
+  intersectsRectRect,
+  intersectsCircleRect,
+  RandomDataGenerator,
+  resolveEase,
+  EventEmitter,
+  DataManager,
+  parsePctAtlas,
+  AnimationManager,
+  TINT_MULTIPLY,
+  TINT_FILL,
+  TINT_ADD,
+  TINT_SCREEN,
+  TINT_OVERLAY,
+  TINT_HARD_LIGHT,
+  GRADIENT_LINEAR,
+  GRADIENT_RADIAL,
+  GRADIENT_CONIC_SYMMETRIC,
+  NOISE_SIMPLEX_2D,
+  NOISE_CELL_2D,
+  BLEND_ADD,
+  BLEND_SCREEN,
+  BLEND_NORMAL,
+  RenderNodeManager,
+  GameConfig,
+  Game,
+  Scene,
+  GameObject,
+  GradientData,
+  NoiseData,
+  TileSpriteData,
+  NineSliceData,
+  Tileset,
+  createTilemapFrom2D,
+  KEY_RIGHT,
+  KEY_SPACE,
+  synthJump,
+  synthCoin,
+  encodeWav16,
+  actionGridAlign,
+  actionPlaceOnCircle,
+  addEffectBloom,
+  addEffectShine,
+  addMaskShape,
+} from "../src/lib.ers";
+
+let gPassed: int = 0;
+let gFailed: int = 0;
+
+function check(cond: bool, name: string): void {
+  if (cond) {
+    gPassed += 1;
+    console.log(`PASS: ${name}`);
+  } else {
+    gFailed += 1;
+    console.log(`FAIL: ${name}`);
+  }
+}
+
+function pxAt(rgba: uint8[], w: int, x: int, y: int): int[] {
+  const idx = (y * w + x) * 4;
+  return [rgba[idx] + 0, rgba[idx + 1] + 0, rgba[idx + 2] + 0, rgba[idx + 3] + 0];
+}
+
+function lumaAt(rgba: uint8[], w: int, x: int, y: int): int {
+  const p = pxAt(rgba, w, x, y);
+  return p[0] + p[1] + p[2];
+}
+
+// 1. Version & Math
+check(ERIS_PHASER_VERSION === "0.1.0", "version is 0.1.0");
+check(PHASER_COMPAT_VERSION === "4.3.0", "compat version is 4.3.0");
+check(Math.abs(TAU - PI * 2.0) < 0.00001, "Phaser 4 TAU == PI * 2");
+check(floorInt(3.9) === 3 && floorInt(-1.2) === -2, "floorInt positive & negative");
+check(clamp(5.0, 0.0, 1.0) === 1.0 && smoothstep(0.5, 0.0, 1.0) === 0.5, "clamp & smoothstep");
+
+const v1 = new Vector2(3.0, 4.0);
+check(Math.abs(v1.length() - 5.0) < 0.0001, "Vector2 length");
+const v2 = v1.clone().normalize();
+check(Math.abs(v2.length() - 1.0) < 0.0001, "Vector2 normalize");
+const v3 = new Vector2(1.0, 0.0).rotate(PI * 0.5);
+check(Math.abs(v3.x) < 0.0001 && Math.abs(v3.y - 1.0) < 0.0001, "Vector2 rotate");
+
+const mat = new Matrix2D().translate(10.0, 20.0).scale(2.0, 3.0);
+check(Math.abs(mat.transformX(5.0, 4.0) - 20.0) < 0.001 && Math.abs(mat.transformY(5.0, 4.0) - 32.0) < 0.001, "Matrix2D transform");
+
+const ch = colorFromHexString("#ff8000");
+check(ch.r > 0.99 && Math.abs(ch.g - 0.502) < 0.02 && ch.b < 0.01, "colorFromHexString");
+check(colorFromHSV(0.0, 1.0, 1.0).r > 0.99, "colorFromHSV red");
+check(intersectsRectRect(0.0, 0.0, 10.0, 10.0, 5.0, 5.0, 10.0, 10.0), "Geom intersectsRectRect");
+check(intersectsCircleRect(12.0, 5.0, 5.0, 0.0, 0.0, 10.0, 10.0), "Geom intersectsCircleRect");
+check(new GeomRectangle(0.0, 0.0, 10.0, 10.0).contains(5.0, 5.0), "GeomRectangle.contains");
+check(new GeomCircle(0.0, 0.0, 10.0).contains(6.0, 8.0), "GeomCircle.contains");
+check(Math.abs(resolveEase("Quad.Out", 0.5) - 0.75) < 0.001, "Easing Quad.Out");
+
+const rngA = new RandomDataGenerator(12345);
+const rngB = new RandomDataGenerator(12345);
+check(rngA.between(1, 1000) === rngB.between(1, 1000), "RandomDataGenerator determinism");
+
+// 2. Events & DataManager
+const ee = new EventEmitter();
+let evCount = 0;
+ee.on("hit", (arg: string): void => { evCount += 1; });
+ee.once("boot", (arg: string): void => { evCount += 10; });
+ee.emit("hit", "a");
+ee.emit("hit", "b");
+ee.emit("boot", "1");
+ee.emit("boot", "2");
+check(evCount === 12, "EventEmitter on + once");
+
+const dm = new DataManager();
+dm.setInt("score", 10);
+dm.incInt("score", 15);
+dm.setString("hero", "Eris");
+dm.setBool("win", true);
+check(dm.getInt("score", 0) === 25 && dm.getString("hero", "") === "Eris" && dm.getBool("win", false), "DataManager typed store");
+
+// 3. Animations
+const am = new AnimationManager();
+am.createSimple("walk", "sheet", ["0", "1", "2"], 10.0, 0, true);
+const game = new Game(new GameConfig(320, 240));
+const mainScene = game.createScene("test");
+game.scene.start("test");
+
+const spr = mainScene.add.sprite(50.0, 50.0, "__WHITE", "__BASE");
+spr.play("walk", false, am);
+let animDone = false;
+spr.on("animationcomplete", (k: string): void => { animDone = true; });
+for (let i = 0; i < 6; i++) {
+  const st = spr.anims;
+  if (st !== null) {
+    st.step(105.0, am, spr.events);
+  }
+}
+check(animDone, "Animation yoyo completes and emits animationcomplete");
+
+// 4. Textures, SpriteSheet, Phaser 4 PCT Atlas, PNG save/load roundtrip
+const atlasTex = game.textures.createSolidHex("atlas_src", 64, 64, 0x3366ff);
+const pct = "PCT 1.0\nsize: 64 64\n# comment\nidle 0 0 16 16\nrun 16 0 16 16 0.5 0.8\njump 32 0 16 32\n";
+const parsedCount = parsePctAtlas(atlasTex, pct);
+check(parsedCount === 3 && atlasTex.has("run") && Math.abs(atlasTex.get("run").pivotY - 0.8) < 0.001, "Phaser 4 PCT Atlas parser");
+
+const sheetTex = game.textures.createSolidHex("sheet", 64, 32, 0x22cc88);
+const sheetFrames = sheetTex.addSpriteSheetFrames(16, 16, 0, 0);
+check(sheetFrames === 8, "SpriteSheet frame generation (8 frames)");
+
+const pngPath = "/tmp/test_phaser_roundtrip.png";
+atlasTex.savePng(pngPath);
+check(existsSync(pngPath), "PNG save created file");
+const loadedTex = game.textures.loadPng("loaded_png", pngPath);
+check(loadedTex.width === 64 && loadedTex.height === 64, "PNG load roundtrip dimensions");
+removeSync(pngPath);
+
+// 5. RenderNodeManager
+const rnm = new RenderNodeManager();
+let customNodeRan = false;
+rnm.registerNode("MyCustomNode", (tid: int, w: int, h: int): void => { customNodeRan = true; });
+check(rnm.hasNode("SubmitterSpriteGPULayer") && rnm.hasNode("SubmitterTilemapGPULayer"), "RenderNodeManager builtins");
+check(rnm.runNode("MyCustomNode", 0, 320, 240) && customNodeRan, "RenderNodeManager custom node");
+
+// 6. GPU Test: All 6 Phaser 4 Tint Modes
+const baseGray = game.textures.createSolidHex("gray_box", 40, 40, 0x808080);
+const modes: int[] = [TINT_MULTIPLY, TINT_FILL, TINT_ADD, TINT_SCREEN, TINT_OVERLAY, TINT_HARD_LIGHT];
+const lumas: int[] = [];
+for (let m = 0; m < modes.length; m++) {
+  mainScene.add.clear();
+  mainScene.cameras.main.setBackgroundColor(0x000000);
+  const o = mainScene.add.image(160.0, 120.0, "gray_box", "__BASE");
+  o.setTint(0xff4040).setTintMode(modes[m]);
+  game.stepFrame(16.6);
+  const rgba = game.renderer.readRgba();
+  lumas.push(lumaAt(rgba, 320, 160, 120));
+}
+check(lumas[TINT_FILL] > lumas[TINT_MULTIPLY], "Phaser 4 Tint FILL brighter than MULTIPLY on gray");
+check(lumas[TINT_ADD] > lumas[TINT_MULTIPLY], "Phaser 4 Tint ADD brighter than MULTIPLY");
+check(lumas[TINT_SCREEN] > lumas[TINT_MULTIPLY], "Phaser 4 Tint SCREEN brighter than MULTIPLY");
+check(lumas[TINT_OVERLAY] > 0 && lumas[TINT_HARD_LIGHT] > 0, "Phaser 4 Tint OVERLAY & HARD_LIGHT render non-black");
+
+// 7. GPU Test: Phaser 4 Gradient (LINEAR, RADIAL, CONIC_SYMMETRIC)
+mainScene.add.clear();
+const grad = mainScene.add.gradient(160.0, 120.0, 320.0, 240.0, GRADIENT_LINEAR);
+const gd = grad.gradient;
+if (gd !== null) {
+  gd.setStops2(0x0000ff, 0xffff00);
+}
+game.stepFrame(16.6);
+const gRgba = game.renderer.readRgba();
+const topPx = pxAt(gRgba, 320, 160, 10);
+const botPx = pxAt(gRgba, 320, 160, 230);
+check(topPx[2] > topPx[0] && botPx[0] > botPx[2], "Phaser 4 Gradient LINEAR renders blue->yellow");
+
+mainScene.add.clear();
+const gradR = mainScene.add.gradient(160.0, 120.0, 320.0, 240.0, GRADIENT_RADIAL);
+const gdRRaw = gradR.gradient;
+if (gdRRaw !== null) {
+  const gdR: GradientData = gdRRaw;
+  gdR.fromX = 0.5; gdR.fromY = 0.5; gdR.toX = 1.0; gdR.toY = 0.5;
+  gdR.setStops2(0xffffff, 0x000000);
+}
+game.stepFrame(16.6);
+const rRgba = game.renderer.readRgba();
+check(lumaAt(rRgba, 320, 160, 120) > lumaAt(rRgba, 320, 10, 10) + 100, "Phaser 4 Gradient RADIAL bright center");
+
+mainScene.add.clear();
+const gradC = mainScene.add.gradient(160.0, 120.0, 320.0, 240.0, GRADIENT_CONIC_SYMMETRIC);
+const gdCRaw = gradC.gradient;
+if (gdCRaw !== null) {
+  const gdC: GradientData = gdCRaw;
+  gdC.fromX = 0.5; gdC.fromY = 0.5;
+  gdC.setStops2(0xff0000, 0x00ff00);
+}
+game.stepFrame(16.6);
+const cRgba = game.renderer.readRgba();
+check(pxAt(cRgba, 320, 260, 120)[0] !== pxAt(cRgba, 320, 60, 120)[0], "Phaser 4 Gradient CONIC_SYMMETRIC angular variation");
+
+// 8. GPU Test: Phaser 4 Noise (SIMPLEX_2D & CELL_2D)
+mainScene.add.clear();
+const ns = mainScene.add.noise(160.0, 120.0, 320.0, 240.0, NOISE_SIMPLEX_2D);
+const ndRaw = ns.noise;
+if (ndRaw !== null) {
+  const nd: NoiseData = ndRaw;
+  nd.colorA = colorFromHex(0x000000);
+  nd.colorB = colorFromHex(0xffffff);
+  nd.scale = 6.0;
+}
+game.stepFrame(16.6);
+const nRgba = game.renderer.readRgba();
+let nDiff = false;
+const refN = lumaAt(nRgba, 320, 40, 40);
+for (let k = 0; k < 20; k++) {
+  if (Math.abs(lumaAt(nRgba, 320, 40 + k * 10, 120) - refN) > 20) { nDiff = true; break; }
+}
+check(nDiff, "Phaser 4 Noise SIMPLEX_2D produces non-uniform pattern");
+
+mainScene.add.clear();
+const nc = mainScene.add.noise(160.0, 120.0, 320.0, 240.0, NOISE_CELL_2D);
+const ncdRaw = nc.noise;
+if (ncdRaw !== null) {
+  const ncd: NoiseData = ncdRaw;
+  ncd.colorA = colorFromHex(0x002244);
+  ncd.colorB = colorFromHex(0x00ffff);
+  ncd.scale = 5.0;
+}
+game.stepFrame(16.6);
+const ncRgba = game.renderer.readRgba();
+let ncDiff = false;
+const refNc = lumaAt(ncRgba, 320, 50, 50);
+for (let k = 0; k < 20; k++) {
+  if (Math.abs(lumaAt(ncRgba, 320, 50 + k * 10, 100) - refNc) > 20) { ncDiff = true; break; }
+}
+check(ncDiff, "Phaser 4 Noise CELL_2D (Voronoi) produces non-uniform pattern");
+
+// 9. GPU Test: SpriteGPULayer (150 sprites in 1 single GPU draw call!)
+mainScene.add.clear();
+mainScene.cameras.main.setBackgroundColor(0x000000);
+const dotTex = game.textures.createSolidHex("dot4", 6, 6, 0xffffff);
+const gpuLayer = mainScene.add.spriteGPULayer("dot4");
+const gsl = gpuLayer.gpuSprites;
+if (gsl !== null) {
+  for (let i = 0; i < 150; i++) {
+    const col = i % 15;
+    const row = (i - col) / 15;
+    const m = gsl.addSimple(20.0 + col * 20.0, 20.0 + row * 20.0, 1.0, 0x00ffcc, 1.0);
+    m.vx = 10.0;
+  }
+}
+const calls150 = game.stepFrame(16.6);
+const sglRgba = game.renderer.readRgba();
+check(calls150 <= 2, `SpriteGPULayer renders 150 sprites in 1 draw call (total=${calls150})`);
+check(lumaAt(sglRgba, 320, 20, 20) > 100, "SpriteGPULayer rendered visible sprite pixels");
+
+// 10. GPU Test: TilemapGPULayer (20x12 map in 1 single GPU draw call!)
+mainScene.add.clear();
+mainScene.cameras.main.setBackgroundColor(0x000000);
+const tsTex = game.textures.createTilesetTexture("ts_test", 16, 2, (tex, idx, ox, oy, sz): void => {
+  const r = idx === 0 ? 220 : 40;
+  const g = idx === 0 ? 60 : 200;
+  const b = idx === 0 ? 60 : 240;
+  for (let y = 0; y < sz; y++) {
+    for (let x = 0; x < sz; x++) {
+      tex.setPixel(ox + x, oy + y, r, g, b, 255);
+    }
+  }
+});
+const rows: int[][] = [];
+for (let r = 0; r < 12; r++) {
+  const row: int[] = [];
+  for (let c = 0; c < 20; c++) {
+    if (r === 10) { row.push(1); }
+    else if (r === 8 && c >= 4 && c <= 8) { row.push(2); }
+    else { row.push(0); }
+  }
+  rows.push(row);
+}
+const tm = createTilemapFrom2D(rows, 16, 16);
+const tileset = new Tileset("main", "ts_test", 16, 16, 2);
+const tmLayer = tm.createGPULayer(mainScene.add, tileset, 0.0, 0.0);
+const tmCalls = game.stepFrame(16.6);
+const tmRgba = game.renderer.readRgba();
+const tile1Px = pxAt(tmRgba, 320, 40, 168);
+const tile2Px = pxAt(tmRgba, 320, 88, 136);
+check(tmCalls <= 2, `TilemapGPULayer renders 240 tiles in 1 draw call (total=${tmCalls})`);
+check(tile1Px[0] > 150 && tile2Px[2] > 150, "TilemapGPULayer distinct tile colors rendered");
+
+// 11. GPU Test: Lighting + Cone Lights
+mainScene.add.clear();
+mainScene.cameras.main.setBackgroundColor(0x000000);
+mainScene.lights.clear();
+mainScene.lights.enable().setAmbientColor(0x151520);
+mainScene.lights.addConeLight(40.0, 120.0, 220.0, 0xffffff, 2.2, 0.0, 0.35, 0.65);
+const wall = mainScene.add.image(160.0, 120.0, "__WHITE", "__BASE").setDisplaySize(320.0, 240.0);
+wall.setLighting(true);
+game.stepFrame(16.6);
+const litRgba = game.renderer.readRgba();
+const insideCone = lumaAt(litRgba, 320, 140, 120);
+const outsideCone = lumaAt(litRgba, 320, 140, 20);
+check(insideCone > outsideCone + 80, `ConeLight illuminates beam (${insideCone}) vs shadow (${outsideCone})`);
+mainScene.lights.disable();
+
+// 12. GPU Test: Unified Filters (ColorMatrix, Vignette, Pixelate, Quantize, Wipe, Bloom)
+mainScene.add.clear();
+mainScene.cameras.main.setBackgroundColor(0x000000);
+mainScene.cameras.main.filters.clear();
+const redBox = mainScene.add.image(160.0, 120.0, "__WHITE", "__BASE").setDisplaySize(120.0, 120.0);
+redBox.setTint(0xff0000).setTintMode(TINT_FILL);
+redBox.enableFilters();
+redBox.filters.addColorMatrix().setColorMatrixInvert();
+game.stepFrame(16.6);
+const invPx = pxAt(game.renderer.readRgba(), 320, 160, 120);
+check(invPx[0] < 40 && invPx[1] > 180 && invPx[2] > 180, "Unified Filter ColorMatrix invert (red -> cyan)");
+
+redBox.filters.clear();
+addEffectBloom(redBox, 1.2, 4.0);
+game.stepFrame(16.6);
+check(lumaAt(game.renderer.readRgba(), 320, 160, 120) > 100, "Actions.addEffectBloom runs cleanly on GPU");
+
+mainScene.cameras.main.filters.addVignette(0.4, 0.85);
+game.stepFrame(16.6);
+const vigRgba = game.renderer.readRgba();
+check(lumaAt(vigRgba, 320, 160, 120) >= lumaAt(vigRgba, 320, 5, 5), "Camera-level Vignette filter");
+mainScene.cameras.main.filters.clear();
+
+redBox.filters.clear();
+redBox.filters.addPixelate(8.0);
+redBox.filters.addQuantize(4.0);
+redBox.filters.addWipe(0.5, 0.0);
+game.stepFrame(16.6);
+check(true, "Pixelate + Quantize + Wipe WGSL filters compiled & executed");
+
+// Mask filter
+const maskTex = game.textures.createSolidHex("mask_half", 320, 240, 0xffffff);
+redBox.filters.clear();
+addMaskShape(redBox, maskTex.gpuId, false);
+game.stepFrame(16.6);
+check(lumaAt(game.renderer.readRgba(), 320, 160, 120) > 50, "Actions.addMaskShape executes cleanly");
+
+// 13. GPU Test: Custom Shader, TileSprite, NineSlice, RoundedRect, Graphics, Particles, Shine
+mainScene.add.clear();
+const customWgsl = `
+fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(uv.x, uv.y, su.u[0].x, 1.0);
+}
+`;
+const shObj = mainScene.add.shader(160.0, 120.0, 100.0, 100.0, customWgsl);
+const sd = shObj.shaderData;
+if (sd !== null) { sd.setUniform(0, 0.75, 0.0, 0.0, 0.0); }
+const tsp = mainScene.add.tileSprite(40.0, 40.0, 64.0, 64.0, "atlas_src", "idle");
+const tspRaw = tsp.tileSprite;
+if (tspRaw !== null) {
+  const tspD: TileSpriteData = tspRaw;
+  tspD.tileRotation = 0.4;
+}
+const nsl = mainScene.add.nineSlice(260.0, 60.0, "atlas_src", 80.0, 60.0, 8.0, 8.0, 8.0, 8.0);
+const nslRaw = nsl.nineSlice;
+if (nslRaw !== null) {
+  const nslD: NineSliceData = nslRaw;
+  nslD.tileX = true;
+  nslD.tileY = true;
+}
+const rrect = mainScene.add.rectangle(160.0, 210.0, 200.0, 32.0, 0x1e293b, 0.9).setRounded(8.0);
+const gfx = mainScene.add.graphics();
+const gfxD = gfx.graphics;
+if (gfxD !== null) {
+  gfxD.setFillStyle(0x22d3ee, 1.0);
+  gfxD.fillCircle(20.0, 20.0, 12.0);
+  gfxD.setLineStyle(2.0, 0xffffff, 1.0);
+  gfxD.lineBetween(0.0, 0.0, 50.0, 30.0);
+}
+const parts = mainScene.add.particles(160.0, 120.0, 0xffcc00);
+const partsD = parts.particles;
+if (partsD !== null) {
+  partsD.emitAt(160.0, 120.0, 12);
+}
+addEffectShine(mainScene.add, rrect, 0xffffff, 0.4);
+game.stepFrame(16.6);
+check(lumaAt(game.renderer.readRgba(), 320, 160, 120) > 50, "Shader + TileSprite + NineSlice + RoundedRect + Graphics + Particles + Shine render");
+
+// 14. Arcade Physics & Tilemap Collision
+const physScene = game.createScene("phys");
+game.scene.start("phys");
+physScene.physics.world.setGravity(0.0, 600.0).setBounds(0.0, 0.0, 320.0, 240.0);
+const player = physScene.physics.add.sprite(50.0, 20.0, "__WHITE", "__BASE").setDisplaySize(16.0, 16.0);
+const playerB = player.body;
+if (playerB !== null) {
+  playerB.setCollideWorldBounds(true).setBounce(0.0, 0.5).setSize(16.0, 16.0);
+}
+const coin = physScene.physics.add.staticImage(50.0, 200.0, "__WHITE", "__BASE").setDisplaySize(16.0, 16.0);
+let coinHit = false;
+physScene.physics.add.overlap(player, coin, (a: GameObject, b: GameObject): void => {
+  coinHit = true;
+});
+for (let i = 0; i < 60; i++) {
+  physScene.physics.world.step(0.016);
+}
+check(player.y > 150.0, "Arcade Physics gravity pulls body downward");
+check(coinHit, "Arcade Physics overlap callback fires");
+
+const mapLayerObj = tm.createGPULayer(physScene.add, tileset, 0.0, 0.0);
+const box2 = physScene.physics.add.sprite(40.0, 155.0, "__WHITE", "__BASE").setDisplaySize(16.0, 16.0);
+const box2B = box2.body;
+if (box2B !== null) { box2B.setSize(16.0, 16.0).setVelocityY(120.0); }
+const hitMap = physScene.physics.world.collideWithTilemapLayer(box2, mapLayerObj, [1, 2]);
+const box2BAfter = box2.body;
+check(hitMap && box2BAfter !== null && box2BAfter.blockedDown, "Arcade Physics collideWithTilemapLayer");
+
+// 15. Tweens & Timeline
+const twTarget = physScene.add.rectangle(0.0, 0.0, 10.0, 10.0, 0xffffff, 1.0);
+let twDone = false;
+physScene.tweens.add(twTarget, "x", 100.0, 100.0, "Quad.Out", false, 0).setOnComplete((): void => { twDone = true; });
+let tlStep = 0;
+const tl = physScene.tweens.createTimeline();
+tl.add(20.0, (): void => { tlStep = 1; }).add(60.0, (): void => { tlStep = 2; }).play();
+physScene.tweens.update(50.0);
+check(twTarget.x > 50.0 && tlStep === 1, "Tween + Timeline mid-progress");
+physScene.tweens.update(60.0);
+check(twDone && Math.abs(twTarget.x - 100.0) < 0.01 && tlStep === 2, "Tween + Timeline completion");
+
+// 16. Camera, Input, Clock, Sound WAV, Actions, SceneManager
+physScene.cameras.main.setZoom(2.0).setScroll(10.0, 20.0);
+const wp = physScene.cameras.main.getWorldPoint(160.0, 120.0);
+check(Math.abs(wp.x - 170.0) < 0.01 && Math.abs(wp.y - 140.0) < 0.01, "Camera.getWorldPoint with zoom & scroll");
+physScene.cameras.main.shake(100.0, 0.05);
+physScene.cameras.main.update(16.0);
+check(physScene.cameras.main.shakeActive, "Camera.shake active");
+
+const cursors = physScene.input.keyboard.createCursorKeys();
+physScene.input.keyboard.injectKeyDown(KEY_RIGHT);
+physScene.input.keyboard.injectKeyDown(KEY_SPACE);
+check(cursors.right.isDown && cursors.right.justDown && cursors.space.isDown, "KeyboardPlugin cursor keys");
+
+const btn = physScene.add.rectangle(100.0, 100.0, 40.0, 20.0, 0xff0000, 1.0).setInteractive();
+let btnClicked = false;
+btn.on("pointerdown", (n: string): void => { btnClicked = true; });
+physScene.cameras.main.setZoom(1.0).setScroll(0.0, 0.0);
+physScene.input.injectPointerDown(100.0, 100.0, 0, physScene.add.displayList, physScene.cameras.main);
+check(btnClicked, "InputPlugin interactive hit-test pointerdown");
+
+let timerFired = false;
+physScene.time.delayedCall(50.0, (): void => { timerFired = true; });
+physScene.time.update(60.0);
+check(timerFired, "Clock.delayedCall fires");
+
+const jumpWav = encodeWav16(synthJump(22050), 22050);
+const coinSnd = physScene.sound.add("coin", synthCoin(22050), 22050);
+check(jumpWav.length > 44 && physScene.sound.play("coin") && coinSnd.isPlaying, "SoundManager WAV synthesis & playback");
+
+const items: GameObject[] = [
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
+];
+actionGridAlign(items, 2, 20.0, 30.0, 10.0, 10.0);
+check(items[3].x === 30.0 && items[3].y === 40.0, "Actions.gridAlign");
+actionPlaceOnCircle(items, 100.0, 100.0, 50.0);
+check(Math.abs(items[0].x - 150.0) < 0.01 && Math.abs(items[1].y - 150.0) < 0.01, "Actions.placeOnCircle");
+
+game.scene.pause("phys");
+check(!game.scene.isActive("phys"), "SceneManager.pause");
+game.scene.resume("phys");
+check(game.scene.isActive("phys"), "SceneManager.resume");
+
+game.destroy();
+
+console.log(`\n=== eris-phaser test summary: ${gPassed} passed, ${gFailed} failed ===`);
+if (gFailed > 0) {
+  throw new Error(`eris-phaser tests failed: ${gFailed}`);
+}

@@ -1,0 +1,6 @@
+eris.lock
+dist/
+*.png
+!docs/images/*.png
+*.wav
+/tmp/
