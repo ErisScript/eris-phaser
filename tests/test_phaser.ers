@@ -149,7 +149,7 @@ class PlayScene extends Scene {
 }
 
 // 1. Version & Math
-check(ERIS_PHASER_VERSION === "0.2.0", "version is 0.2.0");
+check(ERIS_PHASER_VERSION === "0.3.0", "version is 0.3.0");
 check(PHASER_STYLE_VERSION === "4.3.0", "style version is 4.3.0");
 check(Math.abs(TAU - PI * 2.0) < 0.00001, "TAU == PI * 2");
 check(floorInt(3.9) === 3 && floorInt(-1.2) === -2, "floorInt positive & negative");
