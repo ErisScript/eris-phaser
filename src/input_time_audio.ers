@@ -1,6 +1,6 @@
 // eris-phaser/src/input_time_audio.ers — Keyboard, Pointer, InputPlugin, Clock, SoundManager, and Phaser 4 Actions.
 
-import { writeFileBytes } from "std:fs";
+import { readFileBytes, writeFileBytes } from "std:fs";
 import { toU8 } from "std:bytes";
 import {
   WGPU_EVENT_KEY_DOWN,
@@ -120,6 +120,27 @@ export class KeyboardPlugin {
     const k = this.keys.get(keyCode);
     return k !== null ? k.isDown : false;
   }
+
+  addKeys(codes: int[]): Key[] {
+    const out: Key[] = [];
+    for (let i = 0; i < codes.length; i++) {
+      out.push(this.addKey(codes[i]));
+    }
+    return out;
+  }
+
+  justDown(k: Key): bool { return k.justDown; }
+  justUp(k: Key): bool { return k.justUp; }
+
+  on(event: string, fn: (arg: string) => void): KeyboardPlugin {
+    this.events.on(event, fn);
+    return this;
+  }
+
+  removeAllKeys(): void {
+    this.keys = new Map<int, Key>();
+    this.tracked = [];
+  }
 }
 
 export class Pointer {
@@ -138,6 +159,21 @@ export class InputPlugin {
   keyboard: KeyboardPlugin = new KeyboardPlugin();
   activePointer: Pointer = new Pointer();
   events: EventEmitter = new EventEmitter();
+
+  on(event: string, fn: (arg: string) => void): InputPlugin {
+    this.events.on(event, fn);
+    return this;
+  }
+
+  once(event: string, fn: (arg: string) => void): InputPlugin {
+    this.events.once(event, fn);
+    return this;
+  }
+
+  off(event: string): InputPlugin {
+    this.events.off(event);
+    return this;
+  }
 
   beginFrame(): void {
     this.keyboard.beginFrame();
@@ -256,12 +292,18 @@ export class TimerEvent {
 
 export class Clock {
   nowMs: float64 = 0.0;
+  paused: bool = false;
+  timeScale: float64 = 1.0;
   events: TimerEvent[] = [];
 
   addEvent(delayMs: float64, loop: bool, repeat: int, cb: () => void): TimerEvent {
     const ev = new TimerEvent(delayMs, loop, repeat, cb);
     this.events.push(ev);
     return ev;
+  }
+
+  addTimer(delayMs: float64, cb: () => void, loop: bool = false, repeat: int = 0): TimerEvent {
+    return this.addEvent(delayMs, loop, repeat, cb);
   }
 
   delayedCall(delayMs: float64, cb: () => void): TimerEvent {
@@ -273,12 +315,14 @@ export class Clock {
   }
 
   update(deltaMs: float64): void {
-    this.nowMs = this.nowMs + deltaMs;
+    if (this.paused) { return; }
+    const dt = deltaMs * this.timeScale;
+    this.nowMs = this.nowMs + dt;
     const kept: TimerEvent[] = [];
     for (let i = 0; i < this.events.length; i++) {
       const ev = this.events[i];
       if (ev.removed) { continue; }
-      ev.elapsedMs = ev.elapsedMs + deltaMs;
+      ev.elapsedMs = ev.elapsedMs + dt;
       if (ev.elapsedMs >= ev.delayMs) {
         ev.elapsedMs = ev.elapsedMs - ev.delayMs;
         ev.callback();
@@ -299,7 +343,7 @@ export class Clock {
 }
 
 // =========================================================================
-// Sound Manager (16-bit PCM WAV synthesis)
+// Sound Manager (16-bit PCM WAV encode/decode & playback state)
 // =========================================================================
 function pushU16LE(out: uint8[], v: int): void {
   out.push(toU8(v & 255));
@@ -313,7 +357,17 @@ function pushU32LE(out: uint8[], v: int): void {
   out.push(toU8((v >> 24) & 255));
 }
 
-export function encodeWav16(samples: float64[], sampleRate: int): uint8[] {
+function readU16LE(data: uint8[], off: int): int {
+  if (off + 1 >= data.length) { return 0; }
+  return (data[off] + 0) | ((data[off + 1] + 0) << 8);
+}
+
+function readU32LE(data: uint8[], off: int): int {
+  if (off + 3 >= data.length) { return 0; }
+  return (data[off] + 0) | ((data[off + 1] + 0) << 8) | ((data[off + 2] + 0) << 16) | ((data[off + 3] + 0) << 24);
+}
+
+export function encodeWav16(samples: float64[], sampleRate: int = 22050): uint8[] {
   const n = samples.length;
   const dataSize = n * 2;
   const out: uint8[] = [];
@@ -345,7 +399,51 @@ export function encodeWav16(samples: float64[], sampleRate: int): uint8[] {
   return out;
 }
 
-export function synthTone(freq: float64, durationSec: float64, sampleRate: int): float64[] {
+export function decodeWav16(bytes: uint8[]): [int, float64[]] {
+  if (bytes.length < 44) {
+    return [22050, []];
+  }
+  let sampleRate = 22050;
+  let channels = 1;
+  let dataStart = -1;
+  let dataSize = 0;
+  let off = 12;
+  while (off + 8 <= bytes.length) {
+    const c0 = bytes[off] + 0;
+    const c1 = bytes[off + 1] + 0;
+    const c2 = bytes[off + 2] + 0;
+    const c3 = bytes[off + 3] + 0;
+    const chunkSize = readU32LE(bytes, off + 4);
+    const body = off + 8;
+    // "fmt "
+    if (c0 === 102 && c1 === 109 && c2 === 116 && c3 === 32 && body + 16 <= bytes.length) {
+      channels = readU16LE(bytes, body + 2);
+      if (channels <= 0) { channels = 1; }
+      sampleRate = readU32LE(bytes, body + 4);
+    }
+    // "data"
+    if (c0 === 100 && c1 === 97 && c2 === 116 && c3 === 97) {
+      dataStart = body;
+      dataSize = chunkSize;
+      break;
+    }
+    off = body + chunkSize + (chunkSize & 1);
+  }
+  const samples: float64[] = [];
+  if (dataStart < 0) { return [sampleRate, samples]; }
+  const maxEnd = dataStart + dataSize < bytes.length ? dataStart + dataSize : bytes.length;
+  const frameBytes = channels * 2;
+  let p = dataStart;
+  while (p + frameBytes <= maxEnd) {
+    let raw = readU16LE(bytes, p);
+    if (raw >= 32768) { raw = raw - 65536; }
+    samples.push((raw * 1.0) / 32767.0);
+    p = p + frameBytes;
+  }
+  return [sampleRate, samples];
+}
+
+export function synthTone(freq: float64, durationSec: float64, sampleRate: int = 22050): float64[] {
   const n = floorInt(durationSec * (sampleRate * 1.0));
   const out: float64[] = [];
   for (let i = 0; i < n; i++) {
@@ -356,7 +454,7 @@ export function synthTone(freq: float64, durationSec: float64, sampleRate: int):
   return out;
 }
 
-export function synthJump(sampleRate: int): float64[] {
+export function synthJump(sampleRate: int = 22050): float64[] {
   const n = floorInt(0.16 * (sampleRate * 1.0));
   const out: float64[] = [];
   let phase = 0.0;
@@ -369,7 +467,7 @@ export function synthJump(sampleRate: int): float64[] {
   return out;
 }
 
-export function synthCoin(sampleRate: int): float64[] {
+export function synthCoin(sampleRate: int = 22050): float64[] {
   const n = floorInt(0.22 * (sampleRate * 1.0));
   const out: float64[] = [];
   for (let i = 0; i < n; i++) {
@@ -385,20 +483,52 @@ export class SoundHandle {
   key: string = "";
   volume: float64 = 1.0;
   muted: bool = false;
+  loop: bool = false;
+  paused: bool = false;
+  rate: float64 = 1.0;
+  detune: float64 = 0.0;
   isPlaying: bool = false;
   samples: float64[] = [];
   sampleRate: int = 22050;
 
-  constructor(key: string, samples: float64[], sampleRate: int) {
+  constructor(key: string, samples: float64[], sampleRate: int = 22050) {
     this.key = key;
     this.samples = samples;
     this.sampleRate = sampleRate;
   }
 
-  play(): SoundHandle { this.isPlaying = true; return this; }
-  stop(): SoundHandle { this.isPlaying = false; return this; }
+  play(): SoundHandle {
+    this.isPlaying = true;
+    this.paused = false;
+    return this;
+  }
+
+  pause(): SoundHandle {
+    if (this.isPlaying) { this.paused = true; }
+    return this;
+  }
+
+  resume(): SoundHandle {
+    if (this.isPlaying) { this.paused = false; }
+    return this;
+  }
+
+  stop(): SoundHandle {
+    this.isPlaying = false;
+    this.paused = false;
+    return this;
+  }
+
   setVolume(v: float64): SoundHandle { this.volume = clamp01(v); return this; }
   setMute(m: bool): SoundHandle { this.muted = m; return this; }
+  setLoop(v: bool): SoundHandle { this.loop = v; return this; }
+  setRate(r: float64): SoundHandle { this.rate = r > 0.05 ? r : 0.05; return this; }
+  setDetune(d: float64): SoundHandle { this.detune = d; return this; }
+
+  destroy(): void {
+    this.stop();
+    this.samples = [];
+  }
 
   exportWav(path: string): void {
     const wav = encodeWav16(this.samples, this.sampleRate);
@@ -408,28 +538,109 @@ export class SoundHandle {
 
 export class SoundManager {
   sounds: Map<string, SoundHandle> = new Map<string, SoundHandle>();
+  soundOrder: string[] = [];
+  events: EventEmitter = new EventEmitter();
   mute: bool = false;
   volume: float64 = 1.0;
+  rate: float64 = 1.0;
+  detune: float64 = 0.0;
 
-  add(key: string, samples: float64[], sampleRate: int): SoundHandle {
+  add(key: string, samples: float64[], sampleRate: int = 22050): SoundHandle {
     const h = new SoundHandle(key, samples, sampleRate);
+    if (!this.sounds.has(key)) {
+      this.soundOrder.push(key);
+    }
     this.sounds.set(key, h);
     return h;
   }
 
-  play(key: string): bool {
-    const h = this.sounds.get(key);
-    if (h === null) { return false; }
+  addWav(key: string, path: string): SoundHandle {
+    const bytes = readFileBytes(path);
+    const decoded = decodeWav16(bytes);
+    return this.add(key, decoded[1], decoded[0]);
+  }
+
+  play(key: string, volume: float64 = -1.0, loop: bool = false): bool {
+    const hRaw = this.sounds.get(key);
+    if (hRaw === null) { return false; }
+    const h: SoundHandle = hRaw;
+    if (volume >= 0.0) { h.setVolume(volume); }
+    h.setLoop(loop);
     h.play();
+    this.events.emit("play", key);
     return true;
+  }
+
+  stopByKey(key: string): void {
+    const hRaw = this.sounds.get(key);
+    if (hRaw !== null) {
+      const h: SoundHandle = hRaw;
+      h.stop();
+      this.events.emit("stop", key);
+    }
+  }
+
+  stopAll(): void {
+    for (let i = 0; i < this.soundOrder.length; i++) {
+      const h = this.sounds.get(this.soundOrder[i]);
+      if (h !== null) { h.stop(); }
+    }
+    this.events.emit("stopall", "");
+  }
+
+  pauseAll(): void {
+    for (let i = 0; i < this.soundOrder.length; i++) {
+      const h = this.sounds.get(this.soundOrder[i]);
+      if (h !== null) { h.pause(); }
+    }
+  }
+
+  resumeAll(): void {
+    for (let i = 0; i < this.soundOrder.length; i++) {
+      const h = this.sounds.get(this.soundOrder[i]);
+      if (h !== null) { h.resume(); }
+    }
+  }
+
+  removeByKey(key: string): void {
+    const h = this.sounds.get(key);
+    if (h !== null) {
+      h.destroy();
+      this.sounds.delete(key);
+    }
+  }
+
+  removeAll(): void {
+    for (let i = 0; i < this.soundOrder.length; i++) {
+      const h = this.sounds.get(this.soundOrder[i]);
+      if (h !== null) { h.destroy(); }
+    }
+    this.sounds = new Map<string, SoundHandle>();
+    this.soundOrder = [];
+  }
+
+  isPlaying(key: string): bool {
+    const h = this.sounds.get(key);
+    return h !== null && h.isPlaying && !h.paused;
   }
 
   get(key: string): SoundHandle? {
     return this.sounds.get(key);
   }
 
+  getAll(): SoundHandle[] {
+    const out: SoundHandle[] = [];
+    for (let i = 0; i < this.soundOrder.length; i++) {
+      const h = this.sounds.get(this.soundOrder[i]);
+      if (h !== null) { out.push(h); }
+    }
+    return out;
+  }
+
   setMute(m: bool): void { this.mute = m; }
   setVolume(v: float64): void { this.volume = clamp01(v); }
+  setRate(r: float64): void { this.rate = r > 0.05 ? r : 0.05; }
+  setDetune(d: float64): void { this.detune = d; }
 }
 
 // =========================================================================

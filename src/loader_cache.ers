@@ -1,0 +1,484 @@
+// eris-phaser/src/loader_cache.ers — Phaser 4-style CacheManager and LoaderPlugin.
+
+import { readFileSync, readFileBytes, existsSync } from "std:fs";
+import { EventEmitter } from "./events.ers";
+import { Texture, TextureManager } from "./textures.ers";
+import { Tilemap } from "./tilemap.ers";
+import { SoundManager } from "./input_time_audio.ers";
+
+// =========================================================================
+// CacheManager (scene.cache / game.cache)
+// =========================================================================
+export class CacheManager {
+  json: Map<string, string> = new Map<string, string>();
+  text: Map<string, string> = new Map<string, string>();
+  binary: Map<string, uint8[]> = new Map<string, uint8[]>();
+  shader: Map<string, string> = new Map<string, string>();
+  tilemap: Map<string, Tilemap> = new Map<string, Tilemap>();
+
+  addJson(key: string, data: string): CacheManager {
+    this.json.set(key, data);
+    return this;
+  }
+
+  getJson(key: string): string? {
+    return this.json.get(key);
+  }
+
+  hasJson(key: string): bool {
+    return this.json.has(key);
+  }
+
+  removeJson(key: string): void {
+    this.json.delete(key);
+  }
+
+  addText(key: string, data: string): CacheManager {
+    this.text.set(key, data);
+    return this;
+  }
+
+  getText(key: string): string? {
+    return this.text.get(key);
+  }
+
+  hasText(key: string): bool {
+    return this.text.has(key);
+  }
+
+  removeText(key: string): void {
+    this.text.delete(key);
+  }
+
+  addBinary(key: string, data: uint8[]): CacheManager {
+    this.binary.set(key, data);
+    return this;
+  }
+
+  getBinary(key: string): uint8[]? {
+    return this.binary.get(key);
+  }
+
+  hasBinary(key: string): bool {
+    return this.binary.has(key);
+  }
+
+  removeBinary(key: string): void {
+    this.binary.delete(key);
+  }
+
+  addShader(key: string, source: string): CacheManager {
+    this.shader.set(key, source);
+    return this;
+  }
+
+  getShader(key: string): string? {
+    return this.shader.get(key);
+  }
+
+  hasShader(key: string): bool {
+    return this.shader.has(key);
+  }
+
+  removeShader(key: string): void {
+    this.shader.delete(key);
+  }
+
+  addTilemap(key: string, map: Tilemap): CacheManager {
+    this.tilemap.set(key, map);
+    return this;
+  }
+
+  getTilemap(key: string): Tilemap? {
+    return this.tilemap.get(key);
+  }
+
+  hasTilemap(key: string): bool {
+    return this.tilemap.has(key);
+  }
+
+  removeTilemap(key: string): void {
+    this.tilemap.delete(key);
+  }
+
+  clearAll(): void {
+    this.json = new Map<string, string>();
+    this.text = new Map<string, string>();
+    this.binary = new Map<string, uint8[]>();
+    this.shader = new Map<string, string>();
+    this.tilemap = new Map<string, Tilemap>();
+  }
+}
+
+// =========================================================================
+// Lightweight CSV & Tiled JSON Tilemap Parsers
+// =========================================================================
+function parseLoaderInt(s: string): int {
+  const t = s.trim();
+  if (t.length === 0) { return 0; }
+  let i = 0;
+  let neg = false;
+  if ((t.codePointAt(0) ?? 0) === 45) {
+    neg = true;
+    i = 1;
+  }
+  let val = 0;
+  while (i < t.length) {
+    const cp = t.codePointAt(i) ?? 0;
+    if (cp >= 48 && cp <= 57) {
+      val = val * 10 + (cp - 48);
+    } else {
+      break;
+    }
+    i += 1;
+  }
+  return neg ? -val : val;
+}
+
+function indexOfFrom(src: string, needle: string, start: int): int {
+  if (start <= 0) {
+    return src.indexOf(needle);
+  }
+  if (start >= src.length) {
+    return -1;
+  }
+  const rel = src.slice(start, src.length).indexOf(needle);
+  return rel < 0 ? -1 : (start + rel);
+}
+
+function findJsonInt(src: string, fieldName: string, fallback: int): int {
+  const needle = `"${fieldName}"`;
+  let pos = 0;
+  while (pos + needle.length < src.length) {
+    const idx = indexOfFrom(src, needle, pos);
+    if (idx < 0) { return fallback; }
+    let i = idx + needle.length;
+    while (i < src.length) {
+      const cp = src.codePointAt(i) ?? 0;
+      if (cp === 32 || cp === 9 || cp === 10 || cp === 13) { i += 1; }
+      else { break; }
+    }
+    if (i < src.length && (src.codePointAt(i) ?? 0) === 58) {
+      i += 1;
+      while (i < src.length) {
+        const cp = src.codePointAt(i) ?? 0;
+        if (cp === 32 || cp === 9 || cp === 10 || cp === 13) { i += 1; }
+        else { break; }
+      }
+      let end = i;
+      while (end < src.length) {
+        const cp = src.codePointAt(end) ?? 0;
+        if ((cp >= 48 && cp <= 57) || cp === 45) { end += 1; }
+        else { break; }
+      }
+      if (end > i) {
+        return parseLoaderInt(src.slice(i, end));
+      }
+      return fallback;
+    }
+    pos = idx + needle.length;
+  }
+  return fallback;
+}
+
+function findJsonIntArray(src: string, fieldName: string): int[] {
+  const out: int[] = [];
+  const needle = `"${fieldName}"`;
+  const idx = indexOfFrom(src, needle, 0);
+  if (idx < 0) { return out; }
+  const openIdx = indexOfFrom(src, "[", idx + needle.length);
+  if (openIdx < 0) { return out; }
+  const closeIdx = indexOfFrom(src, "]", openIdx + 1);
+  if (closeIdx < 0) { return out; }
+  const body = src.slice(openIdx + 1, closeIdx);
+  let start = 0;
+  for (let i = 0; i <= body.length; i++) {
+    const atEnd = i === body.length;
+    const cp = atEnd ? 44 : (body.codePointAt(i) ?? 0);
+    if (cp === 44) {
+      const tok = body.slice(start, i).trim();
+      if (tok.length > 0) {
+        out.push(parseLoaderInt(tok));
+      }
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
+export function parseCsvTilemap(csvText: string, tileWidth: int = 32, tileHeight: int = 32): Tilemap {
+  const flat: int[] = [];
+  let maxCols = 0;
+  let rows = 0;
+  let lineStart = 0;
+  const n = csvText.length;
+  while (lineStart < n) {
+    let lineEnd = lineStart;
+    while (lineEnd < n && (csvText.codePointAt(lineEnd) ?? 0) !== 10) {
+      lineEnd += 1;
+    }
+    const line = csvText.slice(lineStart, lineEnd).trim();
+    lineStart = lineEnd + 1;
+    if (line.length === 0) { continue; }
+    let cols = 0;
+    let tokStart = 0;
+    for (let i = 0; i <= line.length; i++) {
+      const atEnd = i === line.length;
+      const cp = atEnd ? 44 : (line.codePointAt(i) ?? 0);
+      if (cp === 44) {
+        const tok = line.slice(tokStart, i).trim();
+        if (tok.length > 0) {
+          flat.push(parseLoaderInt(tok));
+          cols += 1;
+        }
+        tokStart = i + 1;
+      }
+    }
+    if (cols > maxCols) { maxCols = cols; }
+    rows += 1;
+  }
+  return new Tilemap(maxCols > 0 ? maxCols : 1, rows > 0 ? rows : 1, tileWidth, tileHeight, flat);
+}
+
+export function parseTiledJsonTilemap(jsonText: string): Tilemap {
+  const w = findJsonInt(jsonText, "width", 1);
+  const h = findJsonInt(jsonText, "height", 1);
+  const tw = findJsonInt(jsonText, "tilewidth", 32);
+  const th = findJsonInt(jsonText, "tileheight", 32);
+  const data = findJsonIntArray(jsonText, "data");
+  return new Tilemap(w > 0 ? w : 1, h > 0 ? h : 1, tw > 0 ? tw : 32, th > 0 ? th : 32, data);
+}
+
+// =========================================================================
+// LoadItem & LoaderPlugin (scene.load)
+// =========================================================================
+export class LoadItem {
+  kind: string = "image";
+  key: string = "";
+  url: string = "";
+  auxUrl: string = "";
+  frameWidth: int = 32;
+  frameHeight: int = 32;
+  margin: int = 0;
+  spacing: int = 0;
+
+  constructor(kind: string, key: string, url: string) {
+    this.kind = kind;
+    this.key = key;
+    this.url = url;
+  }
+}
+
+export class LoaderPlugin {
+  textures: TextureManager;
+  cache: CacheManager;
+  sound: SoundManager;
+  events: EventEmitter = new EventEmitter();
+
+  baseURL: string = "";
+  path: string = "";
+  prefix: string = "";
+  queue: LoadItem[] = [];
+  loading: bool = false;
+  totalToLoad: int = 0;
+  totalComplete: int = 0;
+  totalFailed: int = 0;
+  progress: float64 = 0.0;
+
+  constructor(textures: TextureManager, cache: CacheManager, sound: SoundManager) {
+    this.textures = textures;
+    this.cache = cache;
+    this.sound = sound;
+  }
+
+  setBaseURL(url: string): LoaderPlugin {
+    this.baseURL = url;
+    return this;
+  }
+
+  setPath(p: string): LoaderPlugin {
+    this.path = p;
+    return this;
+  }
+
+  setPrefix(prefix: string): LoaderPlugin {
+    this.prefix = prefix;
+    return this;
+  }
+
+  resolveUrl(raw: string): string {
+    if (raw.startsWith("/")) { return raw; }
+    let full = "";
+    if (this.baseURL.length > 0) {
+      full = this.baseURL;
+      if (!full.endsWith("/")) { full = full + "/"; }
+    }
+    if (this.path.length > 0) {
+      full = full + this.path;
+      if (!full.endsWith("/")) { full = full + "/"; }
+    }
+    return full + raw;
+  }
+
+  resolveKey(raw: string): string {
+    return this.prefix + raw;
+  }
+
+  enqueue(item: LoadItem): LoaderPlugin {
+    this.queue.push(item);
+    return this;
+  }
+
+  image(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("image", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  spritesheet(key: string, url: string, frameWidth: int, frameHeight: int, margin: int = 0, spacing: int = 0): LoaderPlugin {
+    const it = new LoadItem("spritesheet", this.resolveKey(key), this.resolveUrl(url));
+    it.frameWidth = frameWidth;
+    it.frameHeight = frameHeight;
+    it.margin = margin;
+    it.spacing = spacing;
+    return this.enqueue(it);
+  }
+
+  atlasPCT(key: string, textureUrl: string, pctUrl: string): LoaderPlugin {
+    const it = new LoadItem("atlasPCT", this.resolveKey(key), this.resolveUrl(textureUrl));
+    it.auxUrl = this.resolveUrl(pctUrl);
+    return this.enqueue(it);
+  }
+
+  audio(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("audio", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  json(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("json", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  text(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("text", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  binary(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("binary", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  wgsl(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("wgsl", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  glsl(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("glsl", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  tilemapCSV(key: string, url: string, tileWidth: int = 32, tileHeight: int = 32): LoaderPlugin {
+    const it = new LoadItem("tilemapCSV", this.resolveKey(key), this.resolveUrl(url));
+    it.frameWidth = tileWidth;
+    it.frameHeight = tileHeight;
+    return this.enqueue(it);
+  }
+
+  tilemapTiledJSON(key: string, url: string): LoaderPlugin {
+    return this.enqueue(new LoadItem("tilemapTiledJSON", this.resolveKey(key), this.resolveUrl(url)));
+  }
+
+  isLoading(): bool {
+    return this.loading;
+  }
+
+  reset(): void {
+    this.queue = [];
+    this.loading = false;
+    this.totalToLoad = 0;
+    this.totalComplete = 0;
+    this.totalFailed = 0;
+    this.progress = 0.0;
+  }
+
+  processItem(it: LoadItem): bool {
+    if (!existsSync(it.url)) {
+      return false;
+    }
+    if (it.kind === "image") {
+      this.textures.loadPng(it.key, it.url);
+      return true;
+    }
+    if (it.kind === "spritesheet") {
+      const tex: Texture = this.textures.loadPng(it.key, it.url);
+      tex.addSpriteSheetFrames(it.frameWidth, it.frameHeight, it.margin, it.spacing);
+      return true;
+    }
+    if (it.kind === "atlasPCT") {
+      if (!existsSync(it.auxUrl)) { return false; }
+      const tex: Texture = this.textures.loadPng(it.key, it.url);
+      const pctText = readFileSync(it.auxUrl);
+      this.textures.addAtlasPct(it.key, tex, pctText);
+      return true;
+    }
+    if (it.kind === "audio") {
+      this.sound.addWav(it.key, it.url);
+      return true;
+    }
+    if (it.kind === "json") {
+      this.cache.addJson(it.key, readFileSync(it.url));
+      return true;
+    }
+    if (it.kind === "text") {
+      this.cache.addText(it.key, readFileSync(it.url));
+      return true;
+    }
+    if (it.kind === "binary") {
+      this.cache.addBinary(it.key, readFileBytes(it.url));
+      return true;
+    }
+    if (it.kind === "wgsl" || it.kind === "glsl") {
+      this.cache.addShader(it.key, readFileSync(it.url));
+      return true;
+    }
+    if (it.kind === "tilemapCSV") {
+      const map = parseCsvTilemap(readFileSync(it.url), it.frameWidth, it.frameHeight);
+      this.cache.addTilemap(it.key, map);
+      return true;
+    }
+    if (it.kind === "tilemapTiledJSON") {
+      const map = parseTiledJsonTilemap(readFileSync(it.url));
+      this.cache.addTilemap(it.key, map);
+      return true;
+    }
+    return false;
+  }
+
+  start(): int {
+    const items = this.queue;
+    this.queue = [];
+    this.loading = true;
+    this.totalToLoad = items.length;
+    this.totalComplete = 0;
+    this.totalFailed = 0;
+    this.progress = 0.0;
+    this.events.emit("start", `${this.totalToLoad}`);
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const ok = this.processItem(it);
+      if (ok) {
+        this.totalComplete += 1;
+        this.events.emit("filecomplete", it.key);
+        this.events.emit(`filecomplete-${it.kind}-${it.key}`, it.key);
+      } else {
+        this.totalFailed += 1;
+        this.events.emit("loaderror", it.key);
+      }
+      this.progress = this.totalToLoad > 0
+        ? ((this.totalComplete + this.totalFailed) * 1.0) / (this.totalToLoad * 1.0)
+        : 1.0;
+      this.events.emit("progress", `${this.totalComplete}/${this.totalToLoad}`);
+    }
+
+    this.loading = false;
+    this.progress = 1.0;
+    this.events.emit("complete", `${this.totalComplete}`);
+    return this.totalComplete;
+  }
+}

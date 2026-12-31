@@ -1,6 +1,6 @@
-// eris-phaser/src/physics.ers — Phaser 4 Arcade Physics World, Colliders, Overlaps, Tilemap collision.
+// eris-phaser/src/physics.ers — Phaser 4-style Arcade Physics World, Colliders, Overlaps, Tilemap collision.
 
-import { clamp, intersectsRectRect, floorInt } from "./math.ers";
+import { Vector2, clamp, intersectsRectRect, floorInt, angleBetween, distanceBetween } from "./math.ers";
 import { ArcadeBody, GameObject, Group, GameObjectFactory } from "./gameobjects.ers";
 
 export class ArcadeCollider {
@@ -8,11 +8,13 @@ export class ArcadeCollider {
   b: GameObject? = null;
   groupA: Group? = null;
   groupB: Group? = null;
+  tilemapLayer: GameObject? = null;
+  solidIds: int[] = [];
   overlapOnly: bool = false;
   active: bool = true;
   callback: ((objA: GameObject, objB: GameObject) => void)? = null;
 
-  constructor(overlapOnly: bool, cb: ((objA: GameObject, objB: GameObject) => void)?) {
+  constructor(overlapOnly: bool, cb: ((objA: GameObject, objB: GameObject) => void)? = null) {
     this.overlapOnly = overlapOnly;
     this.callback = cb;
   }
@@ -25,13 +27,22 @@ export class ArcadeWorld {
   boundsY: float64 = 0.0;
   boundsWidth: float64 = 800.0;
   boundsHeight: float64 = 600.0;
+  paused: bool = false;
   bodies: GameObject[] = [];
   colliders: ArcadeCollider[] = [];
 
-  constructor(width: float64, height: float64, gravityY: float64) {
+  constructor(width: float64 = 800.0, height: float64 = 600.0, gravityY: float64 = 0.0) {
     this.boundsWidth = width;
     this.boundsHeight = height;
     this.gravityY = gravityY;
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+
+  resume(): void {
+    this.paused = false;
   }
 
   setBounds(x: float64, y: float64, w: float64, h: float64): ArcadeWorld {
@@ -42,13 +53,13 @@ export class ArcadeWorld {
     return this;
   }
 
-  setGravity(gx: float64, gy: float64): ArcadeWorld {
+  setGravity(gx: float64, gy: float64 = 0.0): ArcadeWorld {
     this.gravityX = gx;
     this.gravityY = gy;
     return this;
   }
 
-  enable(obj: GameObject, isStatic: bool): GameObject {
+  enable(obj: GameObject, isStatic: bool = false): GameObject {
     if (obj.body === null) {
       const b = new ArcadeBody(obj.displayWidth(), obj.displayHeight(), isStatic);
       obj.body = b;
@@ -246,35 +257,47 @@ export class ArcadeWorld {
     return hitAny;
   }
 
-  addCollider(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+  addCollider(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
     const col = new ArcadeCollider(false, cb);
     col.a = a; col.b = b;
     this.colliders.push(col);
     return col;
   }
 
-  addOverlap(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+  addOverlap(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
     const col = new ArcadeCollider(true, cb);
     col.a = a; col.b = b;
     this.colliders.push(col);
     return col;
   }
 
-  addGroupCollider(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+  addGroupCollider(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
     const col = new ArcadeCollider(false, cb);
     col.a = a; col.groupB = grp;
     this.colliders.push(col);
     return col;
   }
 
-  addGroupOverlap(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+  addGroupOverlap(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
     const col = new ArcadeCollider(true, cb);
     col.a = a; col.groupB = grp;
+    this.colliders.push(col);
+    return col;
+  }
+
+  addTilemapCollider(a: GameObject, mapLayer: GameObject, solidIds: int[]? = null, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
+    const col = new ArcadeCollider(false, cb);
+    col.a = a;
+    col.tilemapLayer = mapLayer;
+    if (solidIds !== null) {
+      col.solidIds = solidIds;
+    }
     this.colliders.push(col);
     return col;
   }
 
   step(deltaSec: float64): void {
+    if (this.paused) { return; }
     // Integrate dynamic bodies
     for (let i = 0; i < this.bodies.length; i++) {
       const obj = this.bodies[i];
@@ -344,7 +367,14 @@ export class ArcadeWorld {
       const oa = col.a;
       const ob = col.b;
       const gb = col.groupB;
-      if (oa !== null && ob !== null) {
+      const tm = col.tilemapLayer;
+      if (oa !== null && tm !== null) {
+        const hit = this.collideWithTilemapLayer(oa, tm, col.solidIds);
+        if (hit) {
+          const cb = col.callback;
+          if (cb !== null) { cb(oa, tm); }
+        }
+      } else if (oa !== null && ob !== null) {
         const hit = col.overlapOnly ? this.overlap(oa, ob) : this.collide(oa, ob);
         if (hit) {
           const cb = col.callback;
@@ -374,21 +404,26 @@ export class ArcadeFactory {
     this.addFactory = addFactory;
   }
 
-  existing(obj: GameObject, isStatic: bool): GameObject {
+  existing(obj: GameObject, isStatic: bool = false): GameObject {
     return this.world.enable(obj, isStatic);
   }
 
-  sprite(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+  sprite(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
     const obj = this.addFactory.sprite(x, y, textureKey, frame);
     return this.world.enable(obj, false);
   }
 
-  image(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+  staticSprite(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
+    const obj = this.addFactory.sprite(x, y, textureKey, frame);
+    return this.world.enable(obj, true);
+  }
+
+  image(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
     const obj = this.addFactory.image(x, y, textureKey, frame);
     return this.world.enable(obj, false);
   }
 
-  staticImage(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+  staticImage(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
     const obj = this.addFactory.image(x, y, textureKey, frame);
     return this.world.enable(obj, true);
   }
@@ -401,12 +436,24 @@ export class ArcadeFactory {
     return new Group();
   }
 
-  collider(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+  collider(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
     return this.world.addCollider(a, b, cb);
   }
 
-  overlap(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)?): ArcadeCollider {
+  overlap(a: GameObject, b: GameObject, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
     return this.world.addOverlap(a, b, cb);
+  }
+
+  colliderGroup(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
+    return this.world.addGroupCollider(a, grp, cb);
+  }
+
+  overlapGroup(a: GameObject, grp: Group, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
+    return this.world.addGroupOverlap(a, grp, cb);
+  }
+
+  colliderTilemap(a: GameObject, mapLayer: GameObject, solidIds: int[]? = null, cb: ((objA: GameObject, objB: GameObject) => void)? = null): ArcadeCollider {
+    return this.world.addTilemapCollider(a, mapLayer, solidIds, cb);
   }
 }
 
@@ -417,6 +464,76 @@ export class ArcadePhysicsPlugin {
   constructor(width: float64, height: float64, gravityY: float64, addFactory: GameObjectFactory) {
     this.world = new ArcadeWorld(width, height, gravityY);
     this.add = new ArcadeFactory(this.world, addFactory);
+  }
+
+  pause(): void {
+    this.world.pause();
+  }
+
+  resume(): void {
+    this.world.resume();
+  }
+
+  velocityFromRotation(rad: float64, speed: float64): Vector2 {
+    return new Vector2(Math.cos(rad) * speed, Math.sin(rad) * speed);
+  }
+
+  velocityFromAngle(deg: float64, speed: float64): Vector2 {
+    return this.velocityFromRotation(deg * 0.017453292519943295, speed);
+  }
+
+  moveTo(obj: GameObject, x: float64, y: float64, speed: float64 = 60.0): float64 {
+    const ang = angleBetween(obj.x, obj.y, x, y);
+    const bRaw = obj.body;
+    if (bRaw !== null) {
+      const b: ArcadeBody = bRaw;
+      b.velocity.set(Math.cos(ang) * speed, Math.sin(ang) * speed);
+    }
+    return ang;
+  }
+
+  moveToObject(obj: GameObject, dest: GameObject, speed: float64 = 60.0): float64 {
+    return this.moveTo(obj, dest.x, dest.y, speed);
+  }
+
+  accelerateTo(obj: GameObject, x: float64, y: float64, speed: float64 = 60.0): float64 {
+    const ang = angleBetween(obj.x, obj.y, x, y);
+    const bRaw = obj.body;
+    if (bRaw !== null) {
+      const b: ArcadeBody = bRaw;
+      b.acceleration.set(Math.cos(ang) * speed, Math.sin(ang) * speed);
+    }
+    return ang;
+  }
+
+  closest(source: GameObject, targets: GameObject[]): GameObject? {
+    let best: GameObject? = null;
+    let bestDist = 1e30;
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      if (!t.active || t === source) { continue; }
+      const d = distanceBetween(source.x, source.y, t.x, t.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = t;
+      }
+    }
+    return best;
+  }
+
+  furthest(source: GameObject, targets: GameObject[]): GameObject? {
+    let best: GameObject? = null;
+    let bestDist = -1.0;
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      if (!t.active || t === source) { continue; }
+      const d = distanceBetween(source.x, source.y, t.x, t.y);
+      if (d > bestDist) {
+        bestDist = d;
+        best = t;
+      }
+    }
+    return best;
   }
 }
 

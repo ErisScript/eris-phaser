@@ -1,4 +1,4 @@
-// eris-phaser/src/cameras.ers — Phaser 4 Camera & CameraManager with effects, follow, and filters.
+// eris-phaser/src/cameras.ers — Phaser 4-style Camera & CameraManager with effects, follow, deadzone, ignore, and filters.
 
 import { Color, Vector2, clamp, clamp01, linear, colorFromHex } from "./math.ers";
 import { FilterList } from "./render_nodes.ers";
@@ -27,10 +27,17 @@ export class Camera {
   boundW: float64 = 800.0;
   boundH: float64 = 600.0;
 
-  // Follow target
+  // Follow target, offset & deadzone
   followTarget: GameObject? = null;
   followLerpX: float64 = 1.0;
   followLerpY: float64 = 1.0;
+  followOffsetX: float64 = 0.0;
+  followOffsetY: float64 = 0.0;
+  deadzoneW: float64 = 0.0;
+  deadzoneH: float64 = 0.0;
+
+  // Ignored objects
+  ignored: GameObject[] = [];
 
   // Effects: fade, flash, shake
   fadeActive: bool = false;
@@ -69,14 +76,29 @@ export class Camera {
   zoomStart: float64 = 1.0;
   zoomTarget: float64 = 1.0;
 
-  // Phaser 4 unified camera filter list
+  // Phaser 4-style unified camera filter list
   filters: FilterList = new FilterList();
 
-  constructor(x: float64, y: float64, width: float64, height: float64) {
+  constructor(x: float64 = 0.0, y: float64 = 0.0, width: float64 = 800.0, height: float64 = 600.0) {
     this.x = x;
     this.y = y;
     this.width = width;
     this.height = height;
+  }
+
+  setName(name: string): Camera {
+    this.name = name;
+    return this;
+  }
+
+  setAlpha(a: float64): Camera {
+    this.alpha = clamp01(a);
+    return this;
+  }
+
+  setVisible(v: bool): Camera {
+    this.visible = v;
+    return this;
   }
 
   setViewport(x: float64, y: float64, w: float64, h: float64): Camera {
@@ -89,24 +111,24 @@ export class Camera {
     return this;
   }
 
-  setScroll(sx: float64, sy: float64): Camera {
+  setScroll(sx: float64, sy: float64 = 0.0): Camera {
     this.scrollX = sx;
     this.scrollY = sy;
     this.clampToBounds();
     return this;
   }
 
-  setZoom(z: float64): Camera {
+  setZoom(z: float64 = 1.0): Camera {
     this.zoom = z > 0.05 ? z : 0.05;
     return this;
   }
 
-  setRotation(rad: float64): Camera {
+  setRotation(rad: float64 = 0.0): Camera {
     this.rotation = rad;
     return this;
   }
 
-  setRoundPixels(v: bool): Camera {
+  setRoundPixels(v: bool = true): Camera {
     this.roundPixels = v;
     return this;
   }
@@ -126,7 +148,19 @@ export class Camera {
     return this;
   }
 
-  startFollow(target: GameObject, lerpX: float64, lerpY: float64): Camera {
+  setDeadzone(w: float64, h: float64 = 0.0): Camera {
+    this.deadzoneW = w > 0.0 ? w : 0.0;
+    this.deadzoneH = h > 0.0 ? h : 0.0;
+    return this;
+  }
+
+  setFollowOffset(x: float64, y: float64 = 0.0): Camera {
+    this.followOffsetX = x;
+    this.followOffsetY = y;
+    return this;
+  }
+
+  startFollow(target: GameObject, lerpX: float64 = 1.0, lerpY: float64 = 1.0): Camera {
     this.followTarget = target;
     this.followLerpX = clamp(lerpX, 0.01, 1.0);
     this.followLerpY = clamp(lerpY, 0.01, 1.0);
@@ -138,7 +172,34 @@ export class Camera {
     return this;
   }
 
-  fadeIn(durationMs: float64, hex: int): Camera {
+  ignore(obj: GameObject): Camera {
+    if (!this.isIgnored(obj)) {
+      this.ignored.push(obj);
+    }
+    return this;
+  }
+
+  isIgnored(obj: GameObject): bool {
+    for (let i = 0; i < this.ignored.length; i++) {
+      if (this.ignored[i] === obj) { return true; }
+    }
+    return false;
+  }
+
+  resetFX(): Camera {
+    this.fadeActive = false;
+    this.fadeAlpha = 0.0;
+    this.flashActive = false;
+    this.flashAlpha = 0.0;
+    this.shakeActive = false;
+    this.shakeOffsetX = 0.0;
+    this.shakeOffsetY = 0.0;
+    this.panActive = false;
+    this.zoomActive = false;
+    return this;
+  }
+
+  fadeIn(durationMs: float64 = 1000.0, hex: int = 0x000000): Camera {
     this.fadeActive = true;
     this.fadeInMode = true;
     this.fadeTimerMs = 0.0;
@@ -148,7 +209,7 @@ export class Camera {
     return this;
   }
 
-  fadeOut(durationMs: float64, hex: int): Camera {
+  fadeOut(durationMs: float64 = 1000.0, hex: int = 0x000000): Camera {
     this.fadeActive = true;
     this.fadeInMode = false;
     this.fadeTimerMs = 0.0;
@@ -158,7 +219,7 @@ export class Camera {
     return this;
   }
 
-  flash(durationMs: float64, hex: int): Camera {
+  flash(durationMs: float64 = 250.0, hex: int = 0xffffff): Camera {
     this.flashActive = true;
     this.flashTimerMs = 0.0;
     this.flashDurationMs = durationMs > 1.0 ? durationMs : 1.0;
@@ -167,7 +228,7 @@ export class Camera {
     return this;
   }
 
-  shake(durationMs: float64, intensity: float64): Camera {
+  shake(durationMs: float64 = 250.0, intensity: float64 = 0.01): Camera {
     this.shakeActive = true;
     this.shakeTimerMs = 0.0;
     this.shakeDurationMs = durationMs > 1.0 ? durationMs : 1.0;
@@ -175,7 +236,7 @@ export class Camera {
     return this;
   }
 
-  pan(wx: float64, wy: float64, durationMs: float64): Camera {
+  pan(wx: float64, wy: float64, durationMs: float64 = 1000.0): Camera {
     this.panActive = true;
     this.panTimerMs = 0.0;
     this.panDurationMs = durationMs > 1.0 ? durationMs : 1.0;
@@ -186,7 +247,7 @@ export class Camera {
     return this;
   }
 
-  zoomTo(targetZoom: float64, durationMs: float64): Camera {
+  zoomTo(targetZoom: float64, durationMs: float64 = 1000.0): Camera {
     this.zoomActive = true;
     this.zoomTimerMs = 0.0;
     this.zoomDurationMs = durationMs > 1.0 ? durationMs : 1.0;
@@ -227,8 +288,30 @@ export class Camera {
   update(deltaMs: float64): void {
     const ft = this.followTarget;
     if (ft !== null) {
-      const targetX = ft.x - this.width * 0.5;
-      const targetY = ft.y - this.height * 0.5;
+      const fx = ft.x + this.followOffsetX;
+      const fy = ft.y + this.followOffsetY;
+      let targetX = fx - this.width * 0.5;
+      let targetY = fy - this.height * 0.5;
+      if (this.deadzoneW > 0.0 || this.deadzoneH > 0.0) {
+        const cx = this.scrollX + this.width * 0.5;
+        const cy = this.scrollY + this.height * 0.5;
+        const hx = this.deadzoneW * 0.5;
+        const hy = this.deadzoneH * 0.5;
+        if (Math.abs(fx - cx) <= hx) {
+          targetX = this.scrollX;
+        } else if (fx > cx + hx) {
+          targetX = (fx - hx) - this.width * 0.5;
+        } else {
+          targetX = (fx + hx) - this.width * 0.5;
+        }
+        if (Math.abs(fy - cy) <= hy) {
+          targetY = this.scrollY;
+        } else if (fy > cy + hy) {
+          targetY = (fy - hy) - this.height * 0.5;
+        } else {
+          targetY = (fy + hy) - this.height * 0.5;
+        }
+      }
       this.scrollX = linear(this.scrollX, targetX, this.followLerpX);
       this.scrollY = linear(this.scrollY, targetY, this.followLerpY);
       this.clampToBounds();
@@ -292,7 +375,7 @@ export class CameraManager {
     this.cameras.push(m);
   }
 
-  add(x: float64, y: float64, width: float64, height: float64, name: string): Camera {
+  add(x: float64 = 0.0, y: float64 = 0.0, width: float64 = 800.0, height: float64 = 600.0, name: string = ""): Camera {
     const cam = new Camera(x, y, width, height);
     cam.name = name;
     this.cameras.push(cam);

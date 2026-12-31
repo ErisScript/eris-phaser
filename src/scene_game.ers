@@ -1,5 +1,4 @@
-// eris-phaser/src/scene_game.ers — WgpuRenderer (RenderNode execution, Lighting+ConeLights,
-// Unified Filters, 1-draw-call SpriteGPULayer & TilemapGPULayer), Scene, SceneManager, and Game.
+// eris-phaser/src/scene_game.ers — Phaser 4-style WgpuRenderer, ScaleManager, Scene, ScenePlugin, SceneManager, and Game.
 
 import { sleep } from "std:time";
 import {
@@ -39,7 +38,7 @@ import {
   WGPU_FILTER_NEAREST,
   WGPU_ADDRESS_CLAMP_TO_EDGE,
 } from "eris-wgpu";
-import { Color, colorFromHex, floorInt } from "./math.ers";
+import { Color, TAU, DEG_TO_RAD, colorFromHex, floorInt } from "./math.ers";
 import { EventEmitter, DataManager } from "./events.ers";
 import { Texture, TextureManager } from "./textures.ers";
 import { AnimationManager } from "./animations.ers";
@@ -54,35 +53,84 @@ import {
   applySingleFilter,
   applyLightingToTexture,
 } from "./render_nodes.ers";
-import { GameObject, GameObjectFactory, NoiseData } from "./gameobjects.ers";
+import {
+  GameObject,
+  DisplayList,
+  GameObjectFactory,
+  GameObjectCreator,
+  NoiseData,
+} from "./gameobjects.ers";
 import { Camera, CameraManager } from "./cameras.ers";
 import { ArcadePhysicsPlugin } from "./physics.ers";
 import { TweenManager } from "./tweens.ers";
 import { InputPlugin, Clock, SoundManager } from "./input_time_audio.ers";
+import { CacheManager, LoaderPlugin } from "./loader_cache.ers";
 import { writePngRgba } from "./png.ers";
 
 // =========================================================================
-// Scene & SceneManager
+// ScaleManager (scene.scale / game.scale)
+// =========================================================================
+export class ScaleManager {
+  width: int = 800;
+  height: int = 600;
+  baseWidth: int = 800;
+  baseHeight: int = 600;
+  zoom: float64 = 1.0;
+  fullscreen: bool = false;
+  events: EventEmitter = new EventEmitter();
+
+  constructor(width: int = 800, height: int = 600) {
+    this.width = width > 0 ? width : 800;
+    this.height = height > 0 ? height : 600;
+    this.baseWidth = this.width;
+    this.baseHeight = this.height;
+  }
+
+  resize(width: int, height: int): ScaleManager {
+    this.width = width > 0 ? width : 1;
+    this.height = height > 0 ? height : 1;
+    this.events.emit("resize", `${this.width}x${this.height}`);
+    return this;
+  }
+
+  setZoom(z: float64): ScaleManager {
+    this.zoom = z > 0.05 ? z : 0.05;
+    this.events.emit("resize", `${this.width}x${this.height}`);
+    return this;
+  }
+}
+
+// =========================================================================
+// Scene (Base class supporting `class MyScene extends Scene`)
 // =========================================================================
 export class Scene {
   key: string = "default";
   active: bool = false;
   visible: bool = true;
   paused: bool = false;
+  sleeping: bool = false;
   initialized: bool = false;
 
+  game: Game? = null;
+  textures: TextureManager;
+  anims: AnimationManager;
+  sound: SoundManager;
+  cache: CacheManager;
+  registry: DataManager;
+  scale: ScaleManager;
+  data: DataManager = new DataManager();
+  events: EventEmitter = new EventEmitter();
+  children: DisplayList;
   add: GameObjectFactory;
+  make: GameObjectCreator;
+  load: LoaderPlugin;
+  scene: ScenePlugin;
   cameras: CameraManager;
   physics: ArcadePhysicsPlugin;
   tweens: TweenManager = new TweenManager();
   time: Clock = new Clock();
   input: InputPlugin = new InputPlugin();
-  anims: AnimationManager = new AnimationManager();
-  textures: TextureManager;
   lights: LightsManager = new LightsManager();
-  sound: SoundManager = new SoundManager();
-  events: EventEmitter = new EventEmitter();
-  registry: DataManager;
 
   onInit: ((scene: Scene) => void)? = null;
   onPreload: ((scene: Scene) => void)? = null;
@@ -90,20 +138,66 @@ export class Scene {
   onUpdate: ((scene: Scene, timeMs: float64, deltaMs: float64) => void)? = null;
   onShutdown: ((scene: Scene) => void)? = null;
 
-  constructor(key: string, width: float64, height: float64, gravityY: float64, textures: TextureManager, registry: DataManager) {
-    this.key = key;
-    this.textures = textures;
-    this.registry = registry;
-    this.add = new GameObjectFactory(textures);
-    this.cameras = new CameraManager(width, height);
-    this.physics = new ArcadePhysicsPlugin(width, height, gravityY, this.add);
+  // ZERO GPU calls in constructor so `new MyScene()` works before `new Game(cfg)`
+  constructor(key: string = "default") {
+    this.key = key.length > 0 ? key : "default";
+    const dummyTex = new TextureManager(false);
+    const dummyAnims = new AnimationManager();
+    const dummySound = new SoundManager();
+    const dummyCache = new CacheManager();
+    const dummyReg = new DataManager();
+    const dummyScale = new ScaleManager(800, 600);
+    const dummyList = new DisplayList();
+    const dummyMgr = new SceneManager();
+
+    this.textures = dummyTex;
+    this.anims = dummyAnims;
+    this.sound = dummySound;
+    this.cache = dummyCache;
+    this.registry = dummyReg;
+    this.scale = dummyScale;
+    this.children = dummyList;
+    this.add = new GameObjectFactory(dummyTex, dummyAnims, dummyList);
+    this.make = new GameObjectCreator(dummyTex, dummyAnims);
+    this.load = new LoaderPlugin(dummyTex, dummyCache, dummySound);
+    this.scene = new ScenePlugin(dummyMgr, this.key);
+    this.cameras = new CameraManager(800.0, 600.0);
+    this.physics = new ArcadePhysicsPlugin(800.0, 600.0, 0.0, this.add);
   }
 
+  // Called automatically when registered on a Game
+  attachToGame(g: Game): void {
+    this.game = g;
+    this.textures = g.textures;
+    this.anims = g.anims;
+    this.sound = g.sound;
+    this.cache = g.cache;
+    this.registry = g.registry;
+    this.scale = g.scale;
+    const w = g.config.width * 1.0;
+    const h = g.config.height * 1.0;
+    this.children = new DisplayList();
+    this.add = new GameObjectFactory(g.textures, g.anims, this.children);
+    this.make = new GameObjectCreator(g.textures, g.anims);
+    this.load = new LoaderPlugin(g.textures, g.cache, g.sound);
+    this.scene = new ScenePlugin(g.scene, this.key);
+    this.cameras = new CameraManager(w, h);
+    this.cameras.main.setBackgroundColor(g.config.backgroundColor);
+    this.physics = new ArcadePhysicsPlugin(w, h, g.config.gravityY, this.add);
+  }
+
+  // Virtual lifecycle hooks (override in subclasses)
+  init(): void {}
+  preload(): void {}
+  create(): void {}
+  update(time: float64, delta: float64): void {}
+  shutdown(): void {}
+
   setLifecycle(
-    onInit: ((s: Scene) => void)?,
-    onPreload: ((s: Scene) => void)?,
-    onCreate: ((s: Scene) => void)?,
-    onUpdate: ((s: Scene, t: float64, dt: float64) => void)?
+    onInit: ((s: Scene) => void)? = null,
+    onPreload: ((s: Scene) => void)? = null,
+    onCreate: ((s: Scene) => void)? = null,
+    onUpdate: ((s: Scene, t: float64, dt: float64) => void)? = null
   ): Scene {
     this.onInit = onInit;
     this.onPreload = onPreload;
@@ -118,24 +212,34 @@ export class Scene {
     this.active = true;
     this.visible = true;
     this.paused = false;
+    this.sleeping = false;
+
+    this.init();
     const initFn = this.onInit;
     if (initFn !== null) { initFn(this); }
+
+    this.preload();
     const preFn = this.onPreload;
     if (preFn !== null) { preFn(this); }
+    if (this.load.queue.length > 0) {
+      this.load.start();
+    }
+
+    this.create();
     const crFn = this.onCreate;
     if (crFn !== null) { crFn(this); }
     this.events.emit("create", this.key);
   }
 
   step(timeMs: float64, deltaMs: float64): void {
-    if (!this.active || this.paused) { return; }
+    if (!this.active || this.paused || this.sleeping) { return; }
     const deltaSec = deltaMs * 0.001;
     this.time.update(deltaMs);
     this.tweens.update(deltaMs);
     this.physics.world.step(deltaSec);
 
     // Step sprite animations, particle emitters, GPU sprite layers, and noise timers
-    const list = this.add.displayList;
+    const list = this.children.list;
     for (let i = 0; i < list.length; i++) {
       const obj = list[i];
       if (!obj.active) { continue; }
@@ -162,35 +266,72 @@ export class Scene {
       }
     }
 
+    this.update(timeMs, deltaMs);
     const updFn = this.onUpdate;
     if (updFn !== null) { updFn(this, timeMs, deltaMs); }
     this.cameras.update(deltaMs);
     this.events.emit("update", this.key);
   }
 
-  shutdown(): void {
+  internalShutdown(): void {
     this.active = false;
+    this.sleeping = false;
+    this.shutdown();
     const sdFn = this.onShutdown;
     if (sdFn !== null) { sdFn(this); }
-    this.add.clear();
+    this.children.removeAll(true);
     this.events.emit("shutdown", this.key);
   }
 }
 
+// =========================================================================
+// SceneManager & ScenePlugin (this.scene inside Scene)
+// =========================================================================
 export class SceneManager {
   scenes: Map<string, Scene> = new Map<string, Scene>();
   order: string[] = [];
+  game: Game? = null;
 
-  add(scene: Scene): Scene {
+  add(scene: Scene, autoStart: bool = false): Scene {
+    const g = this.game;
+    if (g !== null) {
+      scene.attachToGame(g);
+    }
     if (!this.scenes.has(scene.key)) {
       this.order.push(scene.key);
     }
     this.scenes.set(scene.key, scene);
+    if (autoStart) {
+      this.start(scene.key);
+    }
     return scene;
+  }
+
+  remove(key: string): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.internalShutdown();
+      this.scenes.delete(key);
+    }
+    const kept: string[] = [];
+    for (let i = 0; i < this.order.length; i++) {
+      if (this.order[i] !== key) {
+        kept.push(this.order[i]);
+      }
+    }
+    this.order = kept;
   }
 
   getScene(key: string): Scene? {
     return this.scenes.get(key);
+  }
+
+  indexOf(key: string): int {
+    for (let i = 0; i < this.order.length; i++) {
+      if (this.order[i] === key) { return i; }
+    }
+    return -1;
   }
 
   start(key: string): void {
@@ -198,7 +339,7 @@ export class SceneManager {
       const sRaw = this.scenes.get(this.order[i]);
       if (sRaw !== null) {
         const s: Scene = sRaw;
-        if (s.key !== key && s.active) {
+        if (s.key !== key && (s.active || s.visible)) {
           s.active = false;
           s.visible = false;
         }
@@ -211,6 +352,7 @@ export class SceneManager {
       target.active = true;
       target.visible = true;
       target.paused = false;
+      target.sleeping = false;
     }
   }
 
@@ -222,6 +364,7 @@ export class SceneManager {
       target.active = true;
       target.visible = true;
       target.paused = false;
+      target.sleeping = false;
     }
   }
 
@@ -229,7 +372,7 @@ export class SceneManager {
     const sRaw = this.scenes.get(key);
     if (sRaw !== null) {
       const s: Scene = sRaw;
-      s.shutdown();
+      s.internalShutdown();
       s.visible = false;
     }
   }
@@ -250,27 +393,175 @@ export class SceneManager {
     }
   }
 
+  sleep(key: string): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.sleeping = true;
+      s.visible = false;
+      s.events.emit("sleep", key);
+    }
+  }
+
+  wake(key: string): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.sleeping = false;
+      s.active = true;
+      s.visible = true;
+      s.paused = false;
+      s.events.emit("wake", key);
+    }
+  }
+
+  switchScene(fromKey: string, toKey: string): void {
+    this.sleep(fromKey);
+    const targetRaw = this.scenes.get(toKey);
+    if (targetRaw !== null) {
+      const target: Scene = targetRaw;
+      if (!target.initialized) {
+        target.boot();
+      } else {
+        target.sleeping = false;
+        target.active = true;
+        target.visible = true;
+        target.paused = false;
+        target.events.emit("wake", toKey);
+      }
+    }
+  }
+
   restart(key: string): void {
     const sRaw = this.scenes.get(key);
     if (sRaw !== null) {
       const s: Scene = sRaw;
-      s.shutdown();
+      s.internalShutdown();
       s.initialized = false;
+      const g = this.game;
+      if (g !== null) {
+        s.attachToGame(g);
+      }
       s.boot();
     }
   }
 
   isActive(key: string): bool {
     const s = this.scenes.get(key);
-    return s !== null && s.active && !s.paused;
+    return s !== null && s.active && !s.paused && !s.sleeping;
   }
+
+  isPaused(key: string): bool {
+    const s = this.scenes.get(key);
+    return s !== null && s.paused;
+  }
+
+  isSleeping(key: string): bool {
+    const s = this.scenes.get(key);
+    return s !== null && s.sleeping;
+  }
+
+  isVisible(key: string): bool {
+    const s = this.scenes.get(key);
+    return s !== null && s.visible;
+  }
+
+  setActive(key: string, value: bool): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.active = value;
+    }
+  }
+
+  setVisible(key: string, value: bool): void {
+    const sRaw = this.scenes.get(key);
+    if (sRaw !== null) {
+      const s: Scene = sRaw;
+      s.visible = value;
+    }
+  }
+
+  bringToTop(key: string): void {
+    const idx = this.indexOf(key);
+    if (idx < 0 || idx === this.order.length - 1) { return; }
+    const next: string[] = [];
+    for (let i = 0; i < this.order.length; i++) {
+      if (this.order[i] !== key) { next.push(this.order[i]); }
+    }
+    next.push(key);
+    this.order = next;
+  }
+
+  sendToBack(key: string): void {
+    const idx = this.indexOf(key);
+    if (idx <= 0) { return; }
+    const next: string[] = [key];
+    for (let i = 0; i < this.order.length; i++) {
+      if (this.order[i] !== key) { next.push(this.order[i]); }
+    }
+    this.order = next;
+  }
+
+  moveUp(key: string): void {
+    const idx = this.indexOf(key);
+    if (idx < 0 || idx + 1 >= this.order.length) { return; }
+    const tmp = this.order[idx + 1];
+    this.order[idx + 1] = key;
+    this.order[idx] = tmp;
+  }
+
+  moveDown(key: string): void {
+    const idx = this.indexOf(key);
+    if (idx <= 0) { return; }
+    const tmp = this.order[idx - 1];
+    this.order[idx - 1] = key;
+    this.order[idx] = tmp;
+  }
+}
+
+export class ScenePlugin {
+  manager: SceneManager;
+  ownerKey: string = "default";
+
+  constructor(manager: SceneManager, ownerKey: string = "default") {
+    this.manager = manager;
+    this.ownerKey = ownerKey;
+  }
+
+  resolveKey(key: string): string {
+    return key.length > 0 ? key : this.ownerKey;
+  }
+
+  start(key: string = ""): void { this.manager.start(this.resolveKey(key)); }
+  launch(key: string): void { this.manager.launch(key); }
+  stop(key: string = ""): void { this.manager.stop(this.resolveKey(key)); }
+  pause(key: string = ""): void { this.manager.pause(this.resolveKey(key)); }
+  resume(key: string = ""): void { this.manager.resume(this.resolveKey(key)); }
+  restart(key: string = ""): void { this.manager.restart(this.resolveKey(key)); }
+  sleep(key: string = ""): void { this.manager.sleep(this.resolveKey(key)); }
+  wake(key: string = ""): void { this.manager.wake(this.resolveKey(key)); }
+  switchScene(toKey: string): void { this.manager.switchScene(this.ownerKey, toKey); }
+  get(key: string): Scene? { return this.manager.getScene(key); }
+  isActive(key: string = ""): bool { return this.manager.isActive(this.resolveKey(key)); }
+  isPaused(key: string = ""): bool { return this.manager.isPaused(this.resolveKey(key)); }
+  isSleeping(key: string = ""): bool { return this.manager.isSleeping(this.resolveKey(key)); }
+  isVisible(key: string = ""): bool { return this.manager.isVisible(this.resolveKey(key)); }
+  setActive(key: string, value: bool): void { this.manager.setActive(key, value); }
+  setVisible(key: string, value: bool): void { this.manager.setVisible(key, value); }
+  bringToTop(key: string = ""): void { this.manager.bringToTop(this.resolveKey(key)); }
+  sendToBack(key: string = ""): void { this.manager.sendToBack(this.resolveKey(key)); }
+  moveUp(key: string = ""): void { this.manager.moveUp(this.resolveKey(key)); }
+  moveDown(key: string = ""): void { this.manager.moveDown(this.resolveKey(key)); }
+  add(scene: Scene, autoStart: bool = false): Scene { return this.manager.add(scene, autoStart); }
+  remove(key: string): void { this.manager.remove(key); }
 }
 
 // =========================================================================
 // GameConfig & WgpuRenderer
 // =========================================================================
 export class GameConfig {
-  title: string = "ErisScript Phaser 4";
+  title: string = "ErisScript Phaser 4-style";
   width: int = 800;
   height: int = 600;
   backgroundColor: int = 0x0b0f19;
@@ -282,6 +573,11 @@ export class GameConfig {
   constructor(width: int, height: int) {
     this.width = width > 0 ? width : 800;
     this.height = height > 0 ? height : 600;
+  }
+
+  addScene(s: Scene): GameConfig {
+    this.scenes.push(s);
+    return this;
   }
 }
 
@@ -341,6 +637,10 @@ export class WgpuRenderer {
     parentY: float64
   ): void {
     if (!obj.visible || obj.alpha <= 0.001) { return; }
+    if (cam.isIgnored(obj)) { return; }
+
+    const t = obj.type;
+    if (t === "Zone") { return; }
 
     const sx = (cam.scrollX + cam.shakeOffsetX) * obj.scrollFactorX;
     const sy = (cam.scrollY + cam.shakeOffsetY) * obj.scrollFactorY;
@@ -359,7 +659,6 @@ export class WgpuRenderer {
     const tly = drawY - dh * obj.originY;
     const bMode = toWgpuBlend(obj.blendMode);
     const fMode = this.filterMode();
-    const t = obj.type;
 
     if (t === "Container" || t === "Layer") {
       const sorted = sortByDepth(obj.children);
@@ -430,7 +729,6 @@ export class WgpuRenderer {
         const sy0 = fr.cutY * 1.0;
         const sx1 = (fr.cutX + fr.cutWidth) * 1.0;
         const sy1 = (fr.cutY + fr.cutHeight) * 1.0;
-        // 4 rotated corners
         const x0 = mx + (-hw * cs - -hh * sn);
         const y0 = my + (-hw * sn + -hh * cs);
         const x1 = mx + (hw * cs - -hh * sn);
@@ -514,6 +812,63 @@ export class WgpuRenderer {
       return;
     }
 
+    if (t === "Ellipse") {
+      const rx = dw * 0.5;
+      const ry = dh * 0.5;
+      const segs = 28;
+      if (obj.hasFill && rx > 0.5 && ry > 0.5) {
+        wgpuTriBegin();
+        wgpuTriVertex(drawX, drawY, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+        for (let i = 0; i <= segs; i++) {
+          const ang = ((i * 1.0) / (segs * 1.0)) * TAU;
+          wgpuTriVertex(drawX + Math.cos(ang) * rx, drawY + Math.sin(ang) * ry, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+        }
+        for (let i = 1; i <= segs; i++) {
+          wgpuTriIndex(0); wgpuTriIndex(i); wgpuTriIndex(i + 1);
+        }
+        wgpuTriDraw(dstId, 0, bMode, WGPU_FILTER_LINEAR, WGPU_ADDRESS_CLAMP_TO_EDGE, false);
+      }
+      return;
+    }
+
+    if (t === "Arc") {
+      const r = (dw < dh ? dw : dh) * 0.5;
+      const span = obj.arcEndDeg - obj.arcStartDeg;
+      if (obj.hasFill && r > 0.5) {
+        if (Math.abs(span) >= 359.5) {
+          wgpuDrawCircle(dstId, drawX, drawY, r, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha, 0.0);
+        } else {
+          const segs = 24;
+          const a0 = obj.arcStartDeg * DEG_TO_RAD;
+          const da = (span * DEG_TO_RAD) / (segs * 1.0);
+          wgpuTriBegin();
+          wgpuTriVertex(drawX, drawY, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+          for (let i = 0; i <= segs; i++) {
+            const ang = a0 + da * (i * 1.0);
+            wgpuTriVertex(drawX + Math.cos(ang) * r, drawY + Math.sin(ang) * r, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+          }
+          for (let i = 1; i <= segs; i++) {
+            wgpuTriIndex(0); wgpuTriIndex(i); wgpuTriIndex(i + 1);
+          }
+          wgpuTriDraw(dstId, 0, bMode, WGPU_FILTER_LINEAR, WGPU_ADDRESS_CLAMP_TO_EDGE, false);
+        }
+      }
+      if (obj.strokeWidth > 0.0) {
+        wgpuDrawCircle(dstId, drawX, drawY, r, obj.strokeColor.r, obj.strokeColor.g, obj.strokeColor.b, obj.strokeColor.a * obj.alpha, obj.strokeWidth);
+      }
+      return;
+    }
+
+    if (t === "Triangle") {
+      wgpuTriBegin();
+      wgpuTriVertex(drawX + obj.triX1, drawY + obj.triY1, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+      wgpuTriVertex(drawX + obj.triX2, drawY + obj.triY2, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+      wgpuTriVertex(drawX + obj.triX3, drawY + obj.triY3, 0.0, 0.0, obj.fillColor.r, obj.fillColor.g, obj.fillColor.b, obj.fillColor.a * obj.alpha);
+      wgpuTriIndex(0); wgpuTriIndex(1); wgpuTriIndex(2);
+      wgpuTriDraw(dstId, 0, bMode, WGPU_FILTER_LINEAR, WGPU_ADDRESS_CLAMP_TO_EDGE, false);
+      return;
+    }
+
     if (t === "Line") {
       wgpuDrawLine(
         dstId, drawX, drawY, (parentX + obj.lineEndX) - sx, (parentY + obj.lineEndY) - sy,
@@ -580,7 +935,7 @@ export class WgpuRenderer {
       return;
     }
 
-    if (t === "Text") {
+    if (t === "Text" || t === "BitmapText") {
       const bg = obj.textBgColor;
       if (bg !== null) {
         wgpuDrawRect(dstId, tlx, tly, dw, dh, bg.r, bg.g, bg.b, bg.a * obj.alpha, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -610,7 +965,6 @@ export class WgpuRenderer {
       const midSrcH = th - topH - bh > 1.0 ? th - topH - bh : 1.0;
       const midDstW = dw - lw - rw > 1.0 ? dw - lw - rw : 1.0;
       const midDstH = dh - topH - bh > 1.0 ? dh - topH - bh : 1.0;
-      // 9-patch regions
       wgpuDrawTexturedQuad(dstId, tex.gpuId, 0.0, 0.0, lw, topH, 1.0, 0.0, tlx, 0.0, 1.0, tly, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
       wgpuDrawTexturedQuad(dstId, tex.gpuId, lw, 0.0, midSrcW, topH, midDstW / midSrcW, 0.0, tlx + lw, 0.0, 1.0, tly, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
       wgpuDrawTexturedQuad(dstId, tex.gpuId, tw - rw, 0.0, rw, topH, 1.0, 0.0, tlx + lw + midDstW, 0.0, 1.0, tly, 1.0, 1.0, 1.0, obj.alpha, bMode, fMode);
@@ -623,32 +977,47 @@ export class WgpuRenderer {
       return;
     }
 
-    // Default textured quad: Image, Sprite, Star, RenderTexture, CaptureFrame, Stamp
+    // Default textured quad: Image, Sprite, Star, RenderTexture, DynamicTexture, CaptureFrame, Stamp
     const tex = textures.get(obj.textureKey);
     const fr = tex.get(obj.frameName);
-    const fw = fr.cutWidth * 1.0;
-    const fh = fr.cutHeight * 1.0;
+    let srcX = fr.cutX * 1.0;
+    let srcY = fr.cutY * 1.0;
+    let fw = fr.cutWidth * 1.0;
+    let fh = fr.cutHeight * 1.0;
+    let offX = 0.0;
+    let offY = 0.0;
+    if (obj.hasCrop) {
+      offX = obj.cropX > 0.0 ? obj.cropX : 0.0;
+      offY = obj.cropY > 0.0 ? obj.cropY : 0.0;
+      srcX = srcX + offX;
+      srcY = srcY + offY;
+      fw = obj.cropW < (fw - offX) ? obj.cropW : (fw - offX);
+      fh = obj.cropH < (fh - offY) ? obj.cropH : (fh - offY);
+      if (fw <= 0.0 || fh <= 0.0) { return; }
+    }
     const cs = Math.cos(obj.rotation);
     const sn = Math.sin(obj.rotation);
     const m00 = cs * obj.scaleX;
     const m10 = sn * obj.scaleX;
     const m01 = -sn * obj.scaleY;
     const m11 = cs * obj.scaleY;
-    const pivX = fw * obj.originX;
-    const pivY = fh * obj.originY;
+    const pivX = (fr.cutWidth * 1.0) * obj.originX - offX;
+    const pivY = (fr.cutHeight * 1.0) * obj.originY - offY;
     const m02 = drawX - (m00 * pivX + m01 * pivY);
     const m12 = drawY - (m10 * pivX + m11 * pivY);
 
     if (obj.hasTint || obj.flipX || obj.flipY) {
       const sh = this.shaders.ensureTint();
-      wgpuShaderSetVec4(sh, 0, fr.u0, fr.v0, fr.u1, fr.v1);
+      const tw = tex.width > 0 ? tex.width * 1.0 : 1.0;
+      const th = tex.height > 0 ? tex.height * 1.0 : 1.0;
+      wgpuShaderSetVec4(sh, 0, srcX / tw, srcY / th, (srcX + fw) / tw, (srcY + fh) / th);
       wgpuShaderSetVec4(sh, 1, obj.tintColor.r, obj.tintColor.g, obj.tintColor.b, obj.alpha);
       wgpuShaderSetVec4(sh, 2, obj.tintMode * 1.0, obj.flipX ? 1.0 : 0.0, obj.flipY ? 1.0 : 0.0, 0.0);
       wgpuDrawRectShader(dstId, sh, fw, fh, tex.gpuId, 0, m00, m01, m02, m10, m11, m12, bMode, fMode);
     } else {
       wgpuDrawTexturedQuad(
         dstId, tex.gpuId,
-        fr.cutX * 1.0, fr.cutY * 1.0, fw, fh,
+        srcX, srcY, fw, fh,
         m00, m01, m02, m10, m11, m12,
         1.0, 1.0, 1.0, obj.alpha,
         bMode, fMode
@@ -677,6 +1046,7 @@ export class WgpuRenderer {
   }
 
   drawObjectWithFilters(dstId: int, obj: GameObject, cam: Camera, textures: TextureManager): void {
+    if (cam.isIgnored(obj)) { return; }
     if (obj.filtersEnabled && obj.filters.hasActive()) {
       wgpuTextureClear(this.scratchA, 0.0, 0.0, 0.0, 0.0);
       this.drawObjectRaw(this.scratchA, obj, cam, textures, 0.0, 0.0);
@@ -698,7 +1068,7 @@ export class WgpuRenderer {
     const bg = cam.backgroundColor;
     wgpuTextureClear(this.mainTexId, bg.r, bg.g, bg.b, bg.a);
 
-    const sorted = sortByDepth(scene.add.displayList);
+    const sorted = sortByDepth(scene.children.list);
     let anyLit = false;
     if (scene.lights.active) {
       for (let i = 0; i < sorted.length; i++) {
@@ -747,7 +1117,6 @@ export class WgpuRenderer {
       }
     }
 
-    // Camera-level fade & flash overlays
     if (cam.fadeAlpha > 0.001) {
       wgpuDrawRect(this.mainTexId, 0.0, 0.0, this.width * 1.0, this.height * 1.0, cam.fadeColor.r, cam.fadeColor.g, cam.fadeColor.b, cam.fadeAlpha, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     }
@@ -755,7 +1124,6 @@ export class WgpuRenderer {
       wgpuDrawRect(this.mainTexId, 0.0, 0.0, this.width * 1.0, this.height * 1.0, cam.flashColor.r, cam.flashColor.g, cam.flashColor.b, cam.flashAlpha, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     }
 
-    // Camera-level unified filters
     if (cam.filters.hasActive()) {
       wgpuDrawTexturedQuad(
         this.scratchA, this.mainTexId, 0.0, 0.0, this.width * 1.0, this.height * 1.0,
@@ -797,12 +1165,16 @@ export class WgpuRenderer {
 }
 
 // =========================================================================
-// Game (Top-level Phaser 4 Game instance)
+// Game (Top-level Phaser 4-style Game instance)
 // =========================================================================
 export class Game {
   config: GameConfig;
   textures: TextureManager;
+  anims: AnimationManager = new AnimationManager();
+  sound: SoundManager = new SoundManager();
+  cache: CacheManager = new CacheManager();
   registry: DataManager = new DataManager();
+  scale: ScaleManager;
   scene: SceneManager = new SceneManager();
   renderer: WgpuRenderer;
   timeMs: float64 = 0.0;
@@ -810,27 +1182,25 @@ export class Game {
 
   constructor(config: GameConfig) {
     this.config = config;
+    this.scale = new ScaleManager(config.width, config.height);
     this.renderer = new WgpuRenderer(config.width, config.height, config.pixelArt);
-    this.textures = new TextureManager();
+    this.textures = new TextureManager(true);
+    this.scene.game = this;
     for (let i = 0; i < config.scenes.length; i++) {
-      this.scene.add(config.scenes[i]);
+      this.scene.add(config.scenes[i], false);
     }
     if (config.scenes.length > 0) {
       this.scene.start(config.scenes[0].key);
     }
   }
 
+  addScene(s: Scene, autoStart: bool = false): Scene {
+    return this.scene.add(s, autoStart);
+  }
+
   createScene(key: string): Scene {
-    const s = new Scene(
-      key,
-      this.config.width * 1.0,
-      this.config.height * 1.0,
-      this.config.gravityY,
-      this.textures,
-      this.registry
-    );
-    s.cameras.main.setBackgroundColor(this.config.backgroundColor);
-    this.scene.add(s);
+    const s = new Scene(key);
+    this.scene.add(s, false);
     return s;
   }
 
@@ -841,10 +1211,10 @@ export class Game {
     for (let i = 0; i < this.scene.order.length; i++) {
       const s = this.scene.getScene(this.scene.order[i]);
       if (s === null) { continue; }
-      if (s.active && !s.paused) {
+      if (s.active && !s.paused && !s.sleeping) {
         s.step(this.timeMs, deltaMs);
       }
-      if (s.visible) {
+      if (s.visible && !s.sleeping) {
         totalCalls = totalCalls + this.renderer.renderScene(s);
       }
     }
@@ -869,14 +1239,14 @@ export class Game {
       const evCount = wgpuWindowEventCount();
       for (let i = 0; i < this.scene.order.length; i++) {
         const s = this.scene.getScene(this.scene.order[i]);
-        if (s !== null && s.active) {
+        if (s !== null && s.active && !s.sleeping) {
           s.input.beginFrame();
           for (let e = 0; e < evCount; e++) {
             s.input.handleWgpuEvent(
               wgpuWindowEventType(e),
               wgpuWindowEventA(e),
               wgpuWindowEventB(e),
-              s.add.displayList,
+              s.children.list,
               s.cameras.main
             );
           }
@@ -900,7 +1270,7 @@ export class Game {
   destroy(): void {
     for (let i = 0; i < this.scene.order.length; i++) {
       const s = this.scene.getScene(this.scene.order[i]);
-      if (s !== null) { s.shutdown(); }
+      if (s !== null) { s.internalShutdown(); }
     }
     this.renderer.destroy();
     this.textures.destroyAll();

@@ -1,9 +1,9 @@
-// tests/test_phaser.ers — Comprehensive unit & real Vulkan GPU test suite for eris-phaser (Phaser 4 port).
+// tests/test_phaser.ers — Comprehensive unit & real Vulkan GPU test suite for eris-phaser v0.2.0 (Phaser 4-style engine).
 
-import { existsSync, removeSync } from "std:fs";
+import { existsSync, removeSync, writeFileSync, writeFileBytes } from "std:fs";
 import {
   ERIS_PHASER_VERSION,
-  PHASER_COMPAT_VERSION,
+  PHASER_STYLE_VERSION,
   TAU,
   PI,
   floorInt,
@@ -52,9 +52,12 @@ import {
   createTilemapFrom2D,
   KEY_RIGHT,
   KEY_SPACE,
+  KEY_W,
+  KEY_A,
   synthJump,
   synthCoin,
   encodeWav16,
+  decodeWav16,
   actionGridAlign,
   actionPlaceOnCircle,
   addEffectBloom,
@@ -85,10 +88,70 @@ function lumaAt(rgba: uint8[], w: int, x: int, y: int): int {
   return p[0] + p[1] + p[2];
 }
 
+// Subclassed Scene tests (Phaser 4-style `class MyScene extends Scene`)
+let gTitleLog: string = "";
+let gPlayLog: string = "";
+
+class TitleScene extends Scene {
+  constructor() {
+    super("TitleScene");
+  }
+  init(): void {
+    gTitleLog = gTitleLog + "I";
+  }
+  preload(): void {
+    gTitleLog = gTitleLog + "P";
+    this.load.text("greeting", "/tmp/eris_phaser_test_greeting.txt");
+    this.load.json("cfg", "/tmp/eris_phaser_test_cfg.json");
+    this.load.binary("bin", "/tmp/eris_phaser_test_bin.dat");
+    this.load.wgsl("fx", "/tmp/eris_phaser_test_fx.wgsl");
+    this.load.tilemapCSV("csvmap", "/tmp/eris_phaser_test_map.csv", 16, 16);
+    this.load.tilemapTiledJSON("tiledmap", "/tmp/eris_phaser_test_tiled.json");
+    this.load.audio("sfx_jump", "/tmp/eris_phaser_test_jump.wav");
+    this.load.image("ldr_img", "/tmp/eris_phaser_test_img.png");
+    this.load.spritesheet("ldr_sheet", "/tmp/eris_phaser_test_img.png", 16, 16);
+    this.load.atlasPCT("ldr_atlas", "/tmp/eris_phaser_test_img.png", "/tmp/eris_phaser_test_atlas.pct");
+  }
+  create(): void {
+    gTitleLog = gTitleLog + "C";
+    this.add.text(10.0, 10.0, "TITLE");
+    this.add.bitmapText(10.0, 30.0, "BMP");
+    this.add.triangle(20.0, 20.0, 0.0, 0.0, 10.0, 0.0, 5.0, 10.0, 0xff0000);
+    this.add.ellipse(60.0, 60.0, 30.0, 16.0, 0x00ff00);
+    this.add.arc(100.0, 60.0, 12.0, 0.0, 180.0, 0x0000ff);
+    this.add.zone(0.0, 0.0, 10.0, 10.0);
+  }
+  update(time: float64, delta: float64): void {
+    if (gTitleLog.length < 4) { gTitleLog = gTitleLog + "U"; }
+  }
+  shutdown(): void {
+    gTitleLog = gTitleLog + "S";
+  }
+}
+
+class PlayScene extends Scene {
+  hero: GameObject? = null;
+  constructor() {
+    super("PlayScene");
+  }
+  init(): void { gPlayLog = gPlayLog + "I"; }
+  create(): void {
+    gPlayLog = gPlayLog + "C";
+    this.hero = this.physics.add.sprite(50.0, 50.0, "__WHITE");
+    const h = this.hero;
+    if (h !== null) {
+      h.setVelocity(100.0, -50.0).setBounce(0.5).setCollideWorldBounds();
+    }
+  }
+  update(time: float64, delta: float64): void {
+    if (gPlayLog.length < 3) { gPlayLog = gPlayLog + "U"; }
+  }
+}
+
 // 1. Version & Math
-check(ERIS_PHASER_VERSION === "0.1.0", "version is 0.1.0");
-check(PHASER_COMPAT_VERSION === "4.3.0", "compat version is 4.3.0");
-check(Math.abs(TAU - PI * 2.0) < 0.00001, "Phaser 4 TAU == PI * 2");
+check(ERIS_PHASER_VERSION === "0.2.0", "version is 0.2.0");
+check(PHASER_STYLE_VERSION === "4.3.0", "style version is 4.3.0");
+check(Math.abs(TAU - PI * 2.0) < 0.00001, "TAU == PI * 2");
 check(floorInt(3.9) === 3 && floorInt(-1.2) === -2, "floorInt positive & negative");
 check(clamp(5.0, 0.0, 1.0) === 1.0 && smoothstep(0.5, 0.0, 1.0) === 0.5, "clamp & smoothstep");
 
@@ -133,34 +196,116 @@ dm.setString("hero", "Eris");
 dm.setBool("win", true);
 check(dm.getInt("score", 0) === 25 && dm.getString("hero", "") === "Eris" && dm.getBool("win", false), "DataManager typed store");
 
-// 3. Animations
-const am = new AnimationManager();
-am.createSimple("walk", "sheet", ["0", "1", "2"], 10.0, 0, true);
+// Prepare temp files for LoaderPlugin tests
+writeFileSync("/tmp/eris_phaser_test_greeting.txt", "hello-loader");
+writeFileSync("/tmp/eris_phaser_test_cfg.json", "{\"speed\":42}");
+writeFileBytes("/tmp/eris_phaser_test_bin.dat", encodeWav16(synthJump(), 22050));
+writeFileSync("/tmp/eris_phaser_test_fx.wgsl", "fn eris_fragment(p: vec2<f32>, uv: vec2<f32>, c: vec4<f32>) -> vec4<f32> { return c; }");
+writeFileSync("/tmp/eris_phaser_test_map.csv", "1,2,0\n0,1,2\n");
+writeFileSync("/tmp/eris_phaser_test_tiled.json", "{\"width\":3,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"data\":[1,0,2,2,1,0]}");
+writeFileBytes("/tmp/eris_phaser_test_jump.wav", encodeWav16(synthJump(), 22050));
+writeFileSync("/tmp/eris_phaser_test_atlas.pct", "PCT 1.0\nf0 0 0 16 16\nf1 16 0 16 16\n");
+
+// Create a small PNG via a temporary Game texture
 const game = new Game(new GameConfig(320, 240));
+const tmpPng = game.textures.createSolidHex("tmp_png_src", 32, 16, 0x44aaee);
+tmpPng.savePng("/tmp/eris_phaser_test_img.png");
+
+// 3. Class-based Scene inheritance + LoaderPlugin + CacheManager + ScenePlugin
+const titleScene = new TitleScene();
+const playScene = new PlayScene();
+game.addScene(titleScene, true);
+game.addScene(playScene, false);
+game.stepFrame(16.6);
+check(gTitleLog === "IPCU", `class TitleScene extends Scene lifecycle (got ${gTitleLog})`);
+check(titleScene.load.totalComplete === 10 && titleScene.load.totalFailed === 0, `LoaderPlugin loaded all 10 assets (ok=${titleScene.load.totalComplete}, fail=${titleScene.load.totalFailed})`);
+check((titleScene.cache.getText("greeting") ?? "") === "hello-loader", "CacheManager text");
+check((titleScene.cache.getJson("cfg") ?? "").length > 5, "CacheManager json");
+check((titleScene.cache.getBinary("bin")?.length ?? 0) > 44, "CacheManager binary");
+check((titleScene.cache.getShader("fx") ?? "").length > 10, "CacheManager shader");
+const csvMap = titleScene.cache.getTilemap("csvmap");
+check(csvMap !== null && csvMap.width === 3 && csvMap.height === 2 && csvMap.getTileAt(1, 0) === 2, "LoaderPlugin tilemapCSV parser");
+const tiledMap = titleScene.cache.getTilemap("tiledmap");
+check(tiledMap !== null && tiledMap.width === 3 && tiledMap.height === 2 && tiledMap.getTileAt(2, 0) === 2, "LoaderPlugin tilemapTiledJSON parser");
+check(titleScene.sound.get("sfx_jump") !== null, "LoaderPlugin audio WAV loaded");
+check(titleScene.textures.exists("ldr_img") && titleScene.textures.get("ldr_sheet").getFrameCount() >= 3 && titleScene.textures.get("ldr_atlas").has("f1"), "LoaderPlugin image + spritesheet + atlasPCT");
+
+// Clean up temp loader files
+removeSync("/tmp/eris_phaser_test_greeting.txt");
+removeSync("/tmp/eris_phaser_test_cfg.json");
+removeSync("/tmp/eris_phaser_test_bin.dat");
+removeSync("/tmp/eris_phaser_test_fx.wgsl");
+removeSync("/tmp/eris_phaser_test_map.csv");
+removeSync("/tmp/eris_phaser_test_tiled.json");
+removeSync("/tmp/eris_phaser_test_jump.wav");
+removeSync("/tmp/eris_phaser_test_atlas.pct");
+removeSync("/tmp/eris_phaser_test_img.png");
+
+// Test ScenePlugin switch/sleep/wake/pause/resume/stop
+titleScene.scene.switchScene("PlayScene");
+check(titleScene.scene.isSleeping("TitleScene") && playScene.scene.isActive("PlayScene"), "ScenePlugin switchScene sleeps caller & boots target");
+game.stepFrame(16.6);
+check(gPlayLog === "ICU", `class PlayScene extends Scene lifecycle (got ${gPlayLog})`);
+playScene.scene.pause();
+check(playScene.scene.isPaused(), "ScenePlugin pause self");
+playScene.scene.resume();
+check(playScene.scene.isActive(), "ScenePlugin resume self");
+titleScene.scene.wake();
+check(!titleScene.scene.isSleeping(), "ScenePlugin wake self");
+titleScene.scene.stop();
+check(gTitleLog.endsWith("S"), "ScenePlugin stop invokes shutdown()");
+
+// 4. DisplayList (this.children), GameObjectCreator (this.make), ScaleManager
 const mainScene = game.createScene("test");
 game.scene.start("test");
+const o1 = mainScene.add.rectangle(10.0, 10.0, 8.0, 8.0, 0xff0000).setName("r1");
+const o2 = mainScene.add.rectangle(20.0, 20.0, 8.0, 8.0, 0x00ff00).setName("r2");
+const unattached = mainScene.make.circle(30.0, 30.0, 5.0, 0x0000ff);
+check(mainScene.children.count() === 2 && !mainScene.children.exists(unattached), "this.make creates without adding to DisplayList");
+check(mainScene.children.getByName("r1") === o1, "DisplayList.getByName");
+mainScene.children.bringToTop(o1);
+check(mainScene.children.list[1] === o1, "DisplayList.bringToTop");
+mainScene.children.sendToBack(o1);
+check(mainScene.children.list[0] === o1, "DisplayList.sendToBack");
+mainScene.children.swap(o1, o2);
+check(mainScene.children.list[0] === o2, "DisplayList.swap");
 
-const spr = mainScene.add.sprite(50.0, 50.0, "__WHITE", "__BASE");
-spr.play("walk", false, am);
+let resized = "";
+mainScene.scale.events.on("resize", (s: string): void => { resized = s; });
+mainScene.scale.resize(640, 480);
+check(mainScene.scale.width === 640 && resized === "640x480", "ScaleManager.resize & event");
+
+// 5. Animations via GameObject.play() shortcut
+mainScene.anims.createSimple("walk", "sheet", ["0", "1", "2"], 10.0, 0, true);
+const spr = mainScene.add.sprite(50.0, 50.0, "__WHITE");
+spr.play("walk");
 let animDone = false;
 spr.on("animationcomplete", (k: string): void => { animDone = true; });
 for (let i = 0; i < 6; i++) {
   const st = spr.anims;
   if (st !== null) {
-    st.step(105.0, am, spr.events);
+    st.step(105.0, mainScene.anims, spr.events);
   }
 }
-check(animDone, "Animation yoyo completes and emits animationcomplete");
+check(animDone, "GameObject.play() shortcut + yoyo animationcomplete");
 
-// 4. Textures, SpriteSheet, Phaser 4 PCT Atlas, PNG save/load roundtrip
+// 6. GameObject convenience methods (bounds, flip, crop, text)
+spr.setOrigin(0.5).setScale(2.0).setScrollFactor(0.0).toggleFlipX().setCrop(0.0, 0.0, 1.0, 1.0);
+check(spr.flipX && spr.originX === 0.5 && spr.originY === 0.5 && spr.scaleX === 2.0 && spr.scaleY === 2.0 && spr.scrollFactorY === 0.0 && spr.hasCrop, "GameObject default params + toggleFlipX + setCrop");
+spr.resetFlip().clearCrop();
+check(!spr.flipX && !spr.hasCrop, "GameObject resetFlip + clearCrop");
+const bnd = spr.getBounds();
+check(bnd.width === spr.displayWidth() && spr.getCenter().x === spr.x, "GameObject getBounds + getCenter");
+
+// 7. Textures, SpriteSheet, PCT Atlas, PNG save/load roundtrip
 const atlasTex = game.textures.createSolidHex("atlas_src", 64, 64, 0x3366ff);
 const pct = "PCT 1.0\nsize: 64 64\n# comment\nidle 0 0 16 16\nrun 16 0 16 16 0.5 0.8\njump 32 0 16 32\n";
 const parsedCount = parsePctAtlas(atlasTex, pct);
-check(parsedCount === 3 && atlasTex.has("run") && Math.abs(atlasTex.get("run").pivotY - 0.8) < 0.001, "Phaser 4 PCT Atlas parser");
+check(parsedCount === 3 && atlasTex.has("run") && Math.abs(atlasTex.get("run").pivotY - 0.8) < 0.001, "PCT Atlas parser");
 
 const sheetTex = game.textures.createSolidHex("sheet", 64, 32, 0x22cc88);
-const sheetFrames = sheetTex.addSpriteSheetFrames(16, 16, 0, 0);
-check(sheetFrames === 8, "SpriteSheet frame generation (8 frames)");
+const sheetFrames = sheetTex.addSpriteSheetFrames(16, 16);
+check(sheetFrames === 8 && sheetTex.getFrameCount() === 9, "SpriteSheet default params + getFrameCount");
 
 const pngPath = "/tmp/test_phaser_roundtrip.png";
 atlasTex.savePng(pngPath);
@@ -169,43 +314,41 @@ const loadedTex = game.textures.loadPng("loaded_png", pngPath);
 check(loadedTex.width === 64 && loadedTex.height === 64, "PNG load roundtrip dimensions");
 removeSync(pngPath);
 
-// 5. RenderNodeManager
+// 8. RenderNodeManager
 const rnm = new RenderNodeManager();
 let customNodeRan = false;
 rnm.registerNode("MyCustomNode", (tid: int, w: int, h: int): void => { customNodeRan = true; });
 check(rnm.hasNode("SubmitterSpriteGPULayer") && rnm.hasNode("SubmitterTilemapGPULayer"), "RenderNodeManager builtins");
 check(rnm.runNode("MyCustomNode", 0, 320, 240) && customNodeRan, "RenderNodeManager custom node");
 
-// 6. GPU Test: All 6 Phaser 4 Tint Modes
+// 9. GPU Test: All 6 Tint Modes
 const baseGray = game.textures.createSolidHex("gray_box", 40, 40, 0x808080);
 const modes: int[] = [TINT_MULTIPLY, TINT_FILL, TINT_ADD, TINT_SCREEN, TINT_OVERLAY, TINT_HARD_LIGHT];
 const lumas: int[] = [];
 for (let m = 0; m < modes.length; m++) {
   mainScene.add.clear();
   mainScene.cameras.main.setBackgroundColor(0x000000);
-  const o = mainScene.add.image(160.0, 120.0, "gray_box", "__BASE");
+  const o = mainScene.add.image(160.0, 120.0, "gray_box");
   o.setTint(0xff4040).setTintMode(modes[m]);
   game.stepFrame(16.6);
   const rgba = game.renderer.readRgba();
   lumas.push(lumaAt(rgba, 320, 160, 120));
 }
-check(lumas[TINT_FILL] > lumas[TINT_MULTIPLY], "Phaser 4 Tint FILL brighter than MULTIPLY on gray");
-check(lumas[TINT_ADD] > lumas[TINT_MULTIPLY], "Phaser 4 Tint ADD brighter than MULTIPLY");
-check(lumas[TINT_SCREEN] > lumas[TINT_MULTIPLY], "Phaser 4 Tint SCREEN brighter than MULTIPLY");
-check(lumas[TINT_OVERLAY] > 0 && lumas[TINT_HARD_LIGHT] > 0, "Phaser 4 Tint OVERLAY & HARD_LIGHT render non-black");
+check(lumas[TINT_FILL] > lumas[TINT_MULTIPLY], "Tint FILL brighter than MULTIPLY on gray");
+check(lumas[TINT_ADD] > lumas[TINT_MULTIPLY], "Tint ADD brighter than MULTIPLY");
+check(lumas[TINT_SCREEN] > lumas[TINT_MULTIPLY], "Tint SCREEN brighter than MULTIPLY");
+check(lumas[TINT_OVERLAY] > 0 && lumas[TINT_HARD_LIGHT] > 0, "Tint OVERLAY & HARD_LIGHT render non-black");
 
-// 7. GPU Test: Phaser 4 Gradient (LINEAR, RADIAL, CONIC_SYMMETRIC)
+// 10. GPU Test: Gradient (LINEAR, RADIAL, CONIC_SYMMETRIC)
 mainScene.add.clear();
 const grad = mainScene.add.gradient(160.0, 120.0, 320.0, 240.0, GRADIENT_LINEAR);
 const gd = grad.gradient;
-if (gd !== null) {
-  gd.setStops2(0x0000ff, 0xffff00);
-}
+if (gd !== null) { gd.setStops2(0x0000ff, 0xffff00); }
 game.stepFrame(16.6);
 const gRgba = game.renderer.readRgba();
 const topPx = pxAt(gRgba, 320, 160, 10);
 const botPx = pxAt(gRgba, 320, 160, 230);
-check(topPx[2] > topPx[0] && botPx[0] > botPx[2], "Phaser 4 Gradient LINEAR renders blue->yellow");
+check(topPx[2] > topPx[0] && botPx[0] > botPx[2], "Gradient LINEAR renders blue->yellow");
 
 mainScene.add.clear();
 const gradR = mainScene.add.gradient(160.0, 120.0, 320.0, 240.0, GRADIENT_RADIAL);
@@ -217,7 +360,7 @@ if (gdRRaw !== null) {
 }
 game.stepFrame(16.6);
 const rRgba = game.renderer.readRgba();
-check(lumaAt(rRgba, 320, 160, 120) > lumaAt(rRgba, 320, 10, 10) + 100, "Phaser 4 Gradient RADIAL bright center");
+check(lumaAt(rRgba, 320, 160, 120) > lumaAt(rRgba, 320, 10, 10) + 100, "Gradient RADIAL bright center");
 
 mainScene.add.clear();
 const gradC = mainScene.add.gradient(160.0, 120.0, 320.0, 240.0, GRADIENT_CONIC_SYMMETRIC);
@@ -229,9 +372,9 @@ if (gdCRaw !== null) {
 }
 game.stepFrame(16.6);
 const cRgba = game.renderer.readRgba();
-check(pxAt(cRgba, 320, 260, 120)[0] !== pxAt(cRgba, 320, 60, 120)[0], "Phaser 4 Gradient CONIC_SYMMETRIC angular variation");
+check(pxAt(cRgba, 320, 260, 120)[0] !== pxAt(cRgba, 320, 60, 120)[0], "Gradient CONIC_SYMMETRIC angular variation");
 
-// 8. GPU Test: Phaser 4 Noise (SIMPLEX_2D & CELL_2D)
+// 11. GPU Test: Noise (SIMPLEX_2D & CELL_2D)
 mainScene.add.clear();
 const ns = mainScene.add.noise(160.0, 120.0, 320.0, 240.0, NOISE_SIMPLEX_2D);
 const ndRaw = ns.noise;
@@ -248,7 +391,7 @@ const refN = lumaAt(nRgba, 320, 40, 40);
 for (let k = 0; k < 20; k++) {
   if (Math.abs(lumaAt(nRgba, 320, 40 + k * 10, 120) - refN) > 20) { nDiff = true; break; }
 }
-check(nDiff, "Phaser 4 Noise SIMPLEX_2D produces non-uniform pattern");
+check(nDiff, "Noise SIMPLEX_2D produces non-uniform pattern");
 
 mainScene.add.clear();
 const nc = mainScene.add.noise(160.0, 120.0, 320.0, 240.0, NOISE_CELL_2D);
@@ -266,28 +409,28 @@ const refNc = lumaAt(ncRgba, 320, 50, 50);
 for (let k = 0; k < 20; k++) {
   if (Math.abs(lumaAt(ncRgba, 320, 50 + k * 10, 100) - refNc) > 20) { ncDiff = true; break; }
 }
-check(ncDiff, "Phaser 4 Noise CELL_2D (Voronoi) produces non-uniform pattern");
+check(ncDiff, "Noise CELL_2D (Voronoi) produces non-uniform pattern");
 
-// 9. GPU Test: SpriteGPULayer (150 sprites in 1 single GPU draw call!)
+// 12. GPU Test: SpriteGPULayer (1,000 sprites in 1 single GPU draw call!)
 mainScene.add.clear();
 mainScene.cameras.main.setBackgroundColor(0x000000);
 const dotTex = game.textures.createSolidHex("dot4", 6, 6, 0xffffff);
 const gpuLayer = mainScene.add.spriteGPULayer("dot4");
 const gsl = gpuLayer.gpuSprites;
 if (gsl !== null) {
-  for (let i = 0; i < 150; i++) {
-    const col = i % 15;
-    const row = (i - col) / 15;
-    const m = gsl.addSimple(20.0 + col * 20.0, 20.0 + row * 20.0, 1.0, 0x00ffcc, 1.0);
+  for (let i = 0; i < 1000; i++) {
+    const col = i % 40;
+    const row = (i - col) / 40;
+    const m = gsl.addSimple(8.0 + col * 8.0, 8.0 + row * 9.0, 0.85, 0x00ffcc, 1.0);
     m.vx = 10.0;
   }
 }
-const calls150 = game.stepFrame(16.6);
+const calls1000 = game.stepFrame(16.6);
 const sglRgba = game.renderer.readRgba();
-check(calls150 <= 2, `SpriteGPULayer renders 150 sprites in 1 draw call (total=${calls150})`);
-check(lumaAt(sglRgba, 320, 20, 20) > 100, "SpriteGPULayer rendered visible sprite pixels");
+check(calls1000 <= 2, `SpriteGPULayer renders 1,000 sprites in 1 draw call (total=${calls1000})`);
+check(lumaAt(sglRgba, 320, 8, 8) > 100, "SpriteGPULayer rendered visible sprite pixels");
 
-// 10. GPU Test: TilemapGPULayer (20x12 map in 1 single GPU draw call!)
+// 13. GPU Test: TilemapGPULayer (20x12 map in 1 single GPU draw call!)
 mainScene.add.clear();
 mainScene.cameras.main.setBackgroundColor(0x000000);
 const tsTex = game.textures.createTilesetTexture("ts_test", 16, 2, (tex, idx, ox, oy, sz): void => {
@@ -320,14 +463,14 @@ const tile2Px = pxAt(tmRgba, 320, 88, 136);
 check(tmCalls <= 2, `TilemapGPULayer renders 240 tiles in 1 draw call (total=${tmCalls})`);
 check(tile1Px[0] > 150 && tile2Px[2] > 150, "TilemapGPULayer distinct tile colors rendered");
 
-// 11. GPU Test: Lighting + Cone Lights
+// 14. GPU Test: Lighting + Cone Lights
 mainScene.add.clear();
 mainScene.cameras.main.setBackgroundColor(0x000000);
 mainScene.lights.clear();
 mainScene.lights.enable().setAmbientColor(0x151520);
 mainScene.lights.addConeLight(40.0, 120.0, 220.0, 0xffffff, 2.2, 0.0, 0.35, 0.65);
-const wall = mainScene.add.image(160.0, 120.0, "__WHITE", "__BASE").setDisplaySize(320.0, 240.0);
-wall.setLighting(true);
+const wall = mainScene.add.image(160.0, 120.0, "__WHITE").setDisplaySize(320.0, 240.0);
+wall.setLighting();
 game.stepFrame(16.6);
 const litRgba = game.renderer.readRgba();
 const insideCone = lumaAt(litRgba, 320, 140, 120);
@@ -335,17 +478,22 @@ const outsideCone = lumaAt(litRgba, 320, 140, 20);
 check(insideCone > outsideCone + 80, `ConeLight illuminates beam (${insideCone}) vs shadow (${outsideCone})`);
 mainScene.lights.disable();
 
-// 12. GPU Test: Unified Filters (ColorMatrix, Vignette, Pixelate, Quantize, Wipe, Bloom)
+// 15. GPU Test: Unified Filters & Camera.ignore()
 mainScene.add.clear();
 mainScene.cameras.main.setBackgroundColor(0x000000);
 mainScene.cameras.main.filters.clear();
-const redBox = mainScene.add.image(160.0, 120.0, "__WHITE", "__BASE").setDisplaySize(120.0, 120.0);
+const redBox = mainScene.add.image(160.0, 120.0, "__WHITE").setDisplaySize(120.0, 120.0);
 redBox.setTint(0xff0000).setTintMode(TINT_FILL);
 redBox.enableFilters();
 redBox.filters.addColorMatrix().setColorMatrixInvert();
 game.stepFrame(16.6);
 const invPx = pxAt(game.renderer.readRgba(), 320, 160, 120);
 check(invPx[0] < 40 && invPx[1] > 180 && invPx[2] > 180, "Unified Filter ColorMatrix invert (red -> cyan)");
+
+mainScene.cameras.main.ignore(redBox);
+game.stepFrame(16.6);
+check(lumaAt(game.renderer.readRgba(), 320, 160, 120) === 0, "Camera.ignore skips object during render");
+mainScene.cameras.main.ignored = [];
 
 redBox.filters.clear();
 addEffectBloom(redBox, 1.2, 4.0);
@@ -365,14 +513,13 @@ redBox.filters.addWipe(0.5, 0.0);
 game.stepFrame(16.6);
 check(true, "Pixelate + Quantize + Wipe WGSL filters compiled & executed");
 
-// Mask filter
 const maskTex = game.textures.createSolidHex("mask_half", 320, 240, 0xffffff);
 redBox.filters.clear();
 addMaskShape(redBox, maskTex.gpuId, false);
 game.stepFrame(16.6);
 check(lumaAt(game.renderer.readRgba(), 320, 160, 120) > 50, "Actions.addMaskShape executes cleanly");
 
-// 13. GPU Test: Custom Shader, TileSprite, NineSlice, RoundedRect, Graphics, Particles, Shine
+// 16. GPU Test: Custom Shader, TileSprite, NineSlice, RoundedRect, Triangle, Ellipse, Arc, BitmapText, Graphics, Particles, Shine
 mainScene.add.clear();
 const customWgsl = `
 fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
@@ -388,7 +535,7 @@ if (tspRaw !== null) {
   const tspD: TileSpriteData = tspRaw;
   tspD.tileRotation = 0.4;
 }
-const nsl = mainScene.add.nineSlice(260.0, 60.0, "atlas_src", 80.0, 60.0, 8.0, 8.0, 8.0, 8.0);
+const nsl = mainScene.add.nineSlice(260.0, 60.0, "atlas_src", 80.0, 60.0);
 const nslRaw = nsl.nineSlice;
 if (nslRaw !== null) {
   const nslD: NineSliceData = nslRaw;
@@ -396,6 +543,11 @@ if (nslRaw !== null) {
   nslD.tileY = true;
 }
 const rrect = mainScene.add.rectangle(160.0, 210.0, 200.0, 32.0, 0x1e293b, 0.9).setRounded(8.0);
+mainScene.add.triangle(30.0, 160.0, 0.0, 0.0, 20.0, 0.0, 10.0, 20.0, 0xf43f5e);
+mainScene.add.ellipse(270.0, 150.0, 40.0, 22.0, 0x22d3ee);
+mainScene.add.arc(270.0, 185.0, 14.0, 0.0, 210.0, 0xfbbf24);
+mainScene.add.bitmapText(12.0, 12.0, "ERIS");
+mainScene.add.zone(0.0, 0.0, 16.0, 16.0);
 const gfx = mainScene.add.graphics();
 const gfxD = gfx.graphics;
 if (gfxD !== null) {
@@ -411,18 +563,15 @@ if (partsD !== null) {
 }
 addEffectShine(mainScene.add, rrect, 0xffffff, 0.4);
 game.stepFrame(16.6);
-check(lumaAt(game.renderer.readRgba(), 320, 160, 120) > 50, "Shader + TileSprite + NineSlice + RoundedRect + Graphics + Particles + Shine render");
+check(lumaAt(game.renderer.readRgba(), 320, 160, 120) > 50, "Shader + TileSprite + NineSlice + Shapes + BitmapText + Graphics + Particles + Shine render");
 
-// 14. Arcade Physics & Tilemap Collision
+// 17. Arcade Physics, shortcuts, helpers & automatic tilemap collider
 const physScene = game.createScene("phys");
 game.scene.start("phys");
 physScene.physics.world.setGravity(0.0, 600.0).setBounds(0.0, 0.0, 320.0, 240.0);
-const player = physScene.physics.add.sprite(50.0, 20.0, "__WHITE", "__BASE").setDisplaySize(16.0, 16.0);
-const playerB = player.body;
-if (playerB !== null) {
-  playerB.setCollideWorldBounds(true).setBounce(0.0, 0.5).setSize(16.0, 16.0);
-}
-const coin = physScene.physics.add.staticImage(50.0, 200.0, "__WHITE", "__BASE").setDisplaySize(16.0, 16.0);
+const player = physScene.physics.add.sprite(50.0, 20.0, "__WHITE").setDisplaySize(16.0, 16.0);
+player.setCollideWorldBounds().setBounce(0.0, 0.5).setBodySize(16.0, 16.0);
+const coin = physScene.physics.add.staticImage(50.0, 200.0, "__WHITE").setDisplaySize(16.0, 16.0);
 let coinHit = false;
 physScene.physics.add.overlap(player, coin, (a: GameObject, b: GameObject): void => {
   coinHit = true;
@@ -434,17 +583,30 @@ check(player.y > 150.0, "Arcade Physics gravity pulls body downward");
 check(coinHit, "Arcade Physics overlap callback fires");
 
 const mapLayerObj = tm.createGPULayer(physScene.add, tileset, 0.0, 0.0);
-const box2 = physScene.physics.add.sprite(40.0, 155.0, "__WHITE", "__BASE").setDisplaySize(16.0, 16.0);
-const box2B = box2.body;
-if (box2B !== null) { box2B.setSize(16.0, 16.0).setVelocityY(120.0); }
-const hitMap = physScene.physics.world.collideWithTilemapLayer(box2, mapLayerObj, [1, 2]);
+const box2 = physScene.physics.add.sprite(40.0, 155.0, "__WHITE").setDisplaySize(16.0, 16.0);
+box2.setBodySize(16.0, 16.0).setVelocityY(120.0);
+physScene.physics.add.colliderTilemap(box2, mapLayerObj, [1, 2]);
+physScene.physics.world.step(0.016);
 const box2BAfter = box2.body;
-check(hitMap && box2BAfter !== null && box2BAfter.blockedDown, "Arcade Physics collideWithTilemapLayer");
+check(box2BAfter !== null && box2BAfter.blockedDown, "Arcade Physics automatic colliderTilemap");
 
-// 15. Tweens & Timeline
-const twTarget = physScene.add.rectangle(0.0, 0.0, 10.0, 10.0, 0xffffff, 1.0);
+const vAng = physScene.physics.velocityFromAngle(0.0, 100.0);
+check(Math.abs(vAng.x - 100.0) < 0.01 && Math.abs(vAng.y) < 0.01, "ArcadePhysics.velocityFromAngle");
+physScene.physics.moveTo(box2, 200.0, 155.0, 80.0);
+const mvB = box2.body;
+check(mvB !== null && mvB.velocity.x > 70.0, "ArcadePhysics.moveTo");
+const near = physScene.physics.closest(box2, [coin, player]);
+check(near !== null, "ArcadePhysics.closest");
+physScene.physics.pause();
+check(physScene.physics.world.paused, "ArcadePhysics.pause");
+physScene.physics.resume();
+check(!physScene.physics.world.paused, "ArcadePhysics.resume");
+
+// 18. Tweens & Timeline + helpers
+const twTarget = physScene.add.rectangle(0.0, 0.0, 10.0, 10.0);
 let twDone = false;
-physScene.tweens.add(twTarget, "x", 100.0, 100.0, "Quad.Out", false, 0).setOnComplete((): void => { twDone = true; });
+physScene.tweens.add(twTarget, "x", 100.0, 100.0, "Quad.Out").setOnComplete((): void => { twDone = true; });
+check(physScene.tweens.isTweening(twTarget) && physScene.tweens.getTweensOf(twTarget).length === 1, "TweenManager isTweening & getTweensOf");
 let tlStep = 0;
 const tl = physScene.tweens.createTimeline();
 tl.add(20.0, (): void => { tlStep = 1; }).add(60.0, (): void => { tlStep = 2; }).play();
@@ -452,55 +614,77 @@ physScene.tweens.update(50.0);
 check(twTarget.x > 50.0 && tlStep === 1, "Tween + Timeline mid-progress");
 physScene.tweens.update(60.0);
 check(twDone && Math.abs(twTarget.x - 100.0) < 0.01 && tlStep === 2, "Tween + Timeline completion");
+physScene.tweens.addTo(twTarget, "y", 50.0, 100.0);
+physScene.tweens.pauseAll();
+physScene.tweens.update(50.0);
+check(twTarget.y === 0.0, "TweenManager.pauseAll");
+physScene.tweens.resumeAll();
+physScene.tweens.killAll();
+check(physScene.tweens.activeCount() === 0, "TweenManager.killAll");
 
-// 16. Camera, Input, Clock, Sound WAV, Actions, SceneManager
+// 19. Camera deadzone/followOffset/resetFX, Input, Clock, Sound WAV roundtrip, Actions
 physScene.cameras.main.setZoom(2.0).setScroll(10.0, 20.0);
 const wp = physScene.cameras.main.getWorldPoint(160.0, 120.0);
 check(Math.abs(wp.x - 170.0) < 0.01 && Math.abs(wp.y - 140.0) < 0.01, "Camera.getWorldPoint with zoom & scroll");
 physScene.cameras.main.shake(100.0, 0.05);
 physScene.cameras.main.update(16.0);
 check(physScene.cameras.main.shakeActive, "Camera.shake active");
+physScene.cameras.main.resetFX();
+check(!physScene.cameras.main.shakeActive, "Camera.resetFX");
+physScene.cameras.main.setScroll(0.0, 0.0).setDeadzone(80.0, 80.0).setFollowOffset(0.0, 0.0);
+const dzTgt = physScene.add.rectangle(160.0, 120.0, 8.0, 8.0);
+physScene.cameras.main.startFollow(dzTgt, 1.0, 1.0);
+physScene.cameras.main.update(16.0);
+check(physScene.cameras.main.scrollX === 0.0 && physScene.cameras.main.scrollY === 0.0, "Camera deadzone holds still inside box");
 
 const cursors = physScene.input.keyboard.createCursorKeys();
+const extraKeys = physScene.input.keyboard.addKeys([KEY_W, KEY_A]);
 physScene.input.keyboard.injectKeyDown(KEY_RIGHT);
 physScene.input.keyboard.injectKeyDown(KEY_SPACE);
-check(cursors.right.isDown && cursors.right.justDown && cursors.space.isDown, "KeyboardPlugin cursor keys");
+check(cursors.right.isDown && physScene.input.keyboard.justDown(cursors.right) && cursors.space.isDown && extraKeys.length === 2, "KeyboardPlugin cursor keys + addKeys + justDown");
 
-const btn = physScene.add.rectangle(100.0, 100.0, 40.0, 20.0, 0xff0000, 1.0).setInteractive();
+const btn = physScene.add.rectangle(100.0, 100.0, 40.0, 20.0, 0xff0000).setInteractive();
 let btnClicked = false;
 btn.on("pointerdown", (n: string): void => { btnClicked = true; });
 physScene.cameras.main.setZoom(1.0).setScroll(0.0, 0.0);
-physScene.input.injectPointerDown(100.0, 100.0, 0, physScene.add.displayList, physScene.cameras.main);
+physScene.input.injectPointerDown(100.0, 100.0, 0, physScene.children.list, physScene.cameras.main);
 check(btnClicked, "InputPlugin interactive hit-test pointerdown");
 
 let timerFired = false;
-physScene.time.delayedCall(50.0, (): void => { timerFired = true; });
+physScene.time.addTimer(50.0, (): void => { timerFired = true; });
+physScene.time.paused = true;
 physScene.time.update(60.0);
-check(timerFired, "Clock.delayedCall fires");
+check(!timerFired, "Clock.paused halts timers");
+physScene.time.paused = false;
+physScene.time.update(60.0);
+check(timerFired, "Clock.addTimer fires after unpause");
 
-const jumpWav = encodeWav16(synthJump(22050), 22050);
-const coinSnd = physScene.sound.add("coin", synthCoin(22050), 22050);
-check(jumpWav.length > 44 && physScene.sound.play("coin") && coinSnd.isPlaying, "SoundManager WAV synthesis & playback");
+const jumpWav = encodeWav16(synthJump());
+const decodedWav = decodeWav16(jumpWav);
+check(jumpWav.length > 44 && decodedWav[0] === 22050 && decodedWav[1].length > 1000, "WAV encode/decode roundtrip");
+const coinSnd = physScene.sound.add("coin", synthCoin());
+check(physScene.sound.play("coin", 0.7, true) && physScene.sound.isPlaying("coin") && coinSnd.loop, "SoundManager play + loop + isPlaying");
+physScene.sound.pauseAll();
+check(!physScene.sound.isPlaying("coin"), "SoundManager.pauseAll");
+physScene.sound.resumeAll();
+check(physScene.sound.isPlaying("coin"), "SoundManager.resumeAll");
+physScene.sound.stopAll();
+check(!physScene.sound.isPlaying("coin"), "SoundManager.stopAll");
 
 const items: GameObject[] = [
-  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
-  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
-  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
-  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0),
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0),
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0),
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0),
+  physScene.add.rectangle(0.0, 0.0, 4.0, 4.0),
 ];
 actionGridAlign(items, 2, 20.0, 30.0, 10.0, 10.0);
 check(items[3].x === 30.0 && items[3].y === 40.0, "Actions.gridAlign");
 actionPlaceOnCircle(items, 100.0, 100.0, 50.0);
 check(Math.abs(items[0].x - 150.0) < 0.01 && Math.abs(items[1].y - 150.0) < 0.01, "Actions.placeOnCircle");
 
-game.scene.pause("phys");
-check(!game.scene.isActive("phys"), "SceneManager.pause");
-game.scene.resume("phys");
-check(game.scene.isActive("phys"), "SceneManager.resume");
-
 game.destroy();
 
-console.log(`\n=== eris-phaser test summary: ${gPassed} passed, ${gFailed} failed ===`);
+console.log(`\n=== eris-phaser v${ERIS_PHASER_VERSION} test summary: ${gPassed} passed, ${gFailed} failed ===`);
 if (gFailed > 0) {
   throw new Error(`eris-phaser tests failed: ${gFailed}`);
 }

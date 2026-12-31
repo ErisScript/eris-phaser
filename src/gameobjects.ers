@@ -28,7 +28,7 @@ import {
   WGPU_FILTER_NEAREST,
   WGPU_ADDRESS_CLAMP_TO_EDGE,
 } from "eris-wgpu";
-import { Color, Vector2, Vector4, colorFromHex, colorFromHexA, clamp01, clampInt, floorInt } from "./math.ers";
+import { Color, Vector2, Vector4, GeomRectangle, colorFromHex, colorFromHexA, clamp01, clampInt, floorInt } from "./math.ers";
 import { EventEmitter, DataManager } from "./events.ers";
 import { Texture, TextureManager } from "./textures.ers";
 import { AnimationState, AnimationManager } from "./animations.ers";
@@ -604,16 +604,21 @@ export class GameObject {
   flipY: bool = false;
   blendMode: int = BLEND_NORMAL;
 
-  // Texture / Frame
+  // Texture / Frame / Crop
   textureKey: string = "__WHITE";
   frameName: string = "__BASE";
+  hasCrop: bool = false;
+  cropX: float64 = 0.0;
+  cropY: float64 = 0.0;
+  cropW: float64 = 0.0;
+  cropH: float64 = 0.0;
 
-  // Phaser 4 Tint System (6 modes)
+  // Phaser 4-style Tint System (6 modes)
   hasTint: bool = false;
   tintColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
   tintMode: int = TINT_MULTIPLY;
 
-  // Phaser 4 Lighting & Unified Filters
+  // Phaser 4-style Lighting & Unified Filters
   lightingEnabled: bool = false;
   filtersEnabled: bool = false;
   filters: FilterList = new FilterList();
@@ -627,6 +632,14 @@ export class GameObject {
   lineEndX: float64 = 0.0;
   lineEndY: float64 = 0.0;
   polygonPoints: Vector2[] = [];
+  triX1: float64 = 0.0;
+  triY1: float64 = 0.0;
+  triX2: float64 = 0.0;
+  triY2: float64 = 0.0;
+  triX3: float64 = 0.0;
+  triY3: float64 = 0.0;
+  arcStartDeg: float64 = 0.0;
+  arcEndDeg: float64 = 360.0;
 
   // Text
   textContent: string = "";
@@ -634,8 +647,9 @@ export class GameObject {
   textColor: Color = new Color(1.0, 1.0, 1.0, 1.0);
   textBgColor: Color? = null;
   textPadding: float64 = 0.0;
+  textAlign: string = "left";
 
-  // Render Nodes (Phaser 4)
+  // Render Nodes (Phaser 4-style)
   defaultRenderNodes: Map<string, string> = new Map<string, string>();
   customRenderNodes: Map<string, string> = new Map<string, string>();
 
@@ -646,6 +660,7 @@ export class GameObject {
   events: EventEmitter = new EventEmitter();
   data: DataManager = new DataManager();
   anims: AnimationState? = null;
+  animMgr: AnimationManager? = null;
   body: ArcadeBody? = null;
   graphics: GraphicsData? = null;
   particles: ParticleData? = null;
@@ -663,7 +678,7 @@ export class GameObject {
   interactive: bool = false;
   isHovered: bool = false;
 
-  constructor(objType: string, x: float64, y: float64) {
+  constructor(objType: string, x: float64 = 0.0, y: float64 = 0.0) {
     this.type = objType;
     this.x = x;
     this.y = y;
@@ -676,13 +691,19 @@ export class GameObject {
   setVisible(v: bool): GameObject { this.visible = v; return this; }
   setX(x: float64): GameObject { this.x = x; return this; }
   setY(y: float64): GameObject { this.y = y; return this; }
-  setPosition(x: float64, y: float64): GameObject { this.x = x; this.y = y; return this; }
-  setOrigin(ox: float64, oy: float64): GameObject { this.originX = ox; this.originY = oy; return this; }
+  setPosition(x: float64, y: float64 = 0.0): GameObject { this.x = x; this.y = y; return this; }
+
+  setOrigin(ox: float64 = 0.5, oy: float64 = -1.0): GameObject {
+    this.originX = ox;
+    this.originY = oy < 0.0 ? ox : oy;
+    return this;
+  }
+
   setSize(w: float64, h: float64): GameObject { this.width = w; this.height = h; return this; }
 
-  setScale(sx: float64, sy: float64): GameObject {
+  setScale(sx: float64, sy: float64 = -999999.0): GameObject {
     this.scaleX = sx;
-    this.scaleY = sy;
+    this.scaleY = sy < -999998.0 ? sx : sy;
     return this;
   }
 
@@ -698,18 +719,41 @@ export class GameObject {
     return this;
   }
 
-  setRotation(rad: float64): GameObject { this.rotation = rad; return this; }
-  setAngle(deg: float64): GameObject { this.rotation = deg * 0.017453292519943295; return this; }
+  setRotation(rad: float64 = 0.0): GameObject { this.rotation = rad; return this; }
+  setAngle(deg: float64 = 0.0): GameObject { this.rotation = deg * 0.017453292519943295; return this; }
   angleDeg(): float64 { return this.rotation * 57.29577951308232; }
-  setAlpha(a: float64): GameObject { this.alpha = clamp01(a); return this; }
-  setDepth(d: float64): GameObject { this.depth = d; return this; }
-  setScrollFactor(sx: float64, sy: float64): GameObject { this.scrollFactorX = sx; this.scrollFactorY = sy; return this; }
+  setAlpha(a: float64 = 1.0): GameObject { this.alpha = clamp01(a); return this; }
+  setDepth(d: float64 = 0.0): GameObject { this.depth = d; return this; }
+
+  setScrollFactor(sx: float64, sy: float64 = -999999.0): GameObject {
+    this.scrollFactorX = sx;
+    this.scrollFactorY = sy < -999998.0 ? sx : sy;
+    return this;
+  }
+
   setFlip(fx: bool, fy: bool): GameObject { this.flipX = fx; this.flipY = fy; return this; }
   setFlipX(fx: bool): GameObject { this.flipX = fx; return this; }
   setFlipY(fy: bool): GameObject { this.flipY = fy; return this; }
+  toggleFlipX(): GameObject { this.flipX = !this.flipX; return this; }
+  toggleFlipY(): GameObject { this.flipY = !this.flipY; return this; }
+  resetFlip(): GameObject { this.flipX = false; this.flipY = false; return this; }
   setBlendMode(mode: int): GameObject { this.blendMode = mode; return this; }
 
-  // --- Phaser 4 Tint ---
+  setCrop(x: float64, y: float64, w: float64, h: float64): GameObject {
+    this.hasCrop = true;
+    this.cropX = x;
+    this.cropY = y;
+    this.cropW = w > 0.0 ? w : 0.0;
+    this.cropH = h > 0.0 ? h : 0.0;
+    return this;
+  }
+
+  clearCrop(): GameObject {
+    this.hasCrop = false;
+    return this;
+  }
+
+  // --- Phaser 4-style Tint ---
   setTint(hex: int): GameObject {
     this.hasTint = true;
     this.tintColor = colorFromHex(hex);
@@ -727,8 +771,8 @@ export class GameObject {
     return this;
   }
 
-  // --- Phaser 4 Lighting & Unified Filters ---
-  setLighting(enabled: bool): GameObject {
+  // --- Phaser 4-style Lighting & Unified Filters ---
+  setLighting(enabled: bool = true): GameObject {
     this.lightingEnabled = enabled;
     return this;
   }
@@ -738,19 +782,24 @@ export class GameObject {
     return this;
   }
 
+  disableFilters(): GameObject {
+    this.filtersEnabled = false;
+    return this;
+  }
+
   setRenderNode(role: string, nodeName: string): GameObject {
     this.customRenderNodes.set(role, nodeName);
     return this;
   }
 
   // --- Shapes ---
-  setFillStyle(hex: int, alpha: float64): GameObject {
+  setFillStyle(hex: int, alpha: float64 = 1.0): GameObject {
     this.fillColor = colorFromHexA(hex, alpha);
     this.hasFill = alpha > 0.0;
     return this;
   }
 
-  setStrokeStyle(width: float64, hex: int, alpha: float64): GameObject {
+  setStrokeStyle(width: float64, hex: int, alpha: float64 = 1.0): GameObject {
     this.strokeWidth = width;
     this.strokeColor = colorFromHexA(hex, alpha);
     return this;
@@ -769,6 +818,15 @@ export class GameObject {
     return this;
   }
 
+  appendText(txt: string): GameObject {
+    return this.setText(this.textContent + txt);
+  }
+
+  setAlign(align: string): GameObject {
+    this.textAlign = align;
+    return this;
+  }
+
   setFontSize(px: float64): GameObject {
     this.fontScale = px / 7.0;
     this.setText(this.textContent);
@@ -780,7 +838,7 @@ export class GameObject {
     return this;
   }
 
-  setBackgroundColor(hex: int, alpha: float64): GameObject {
+  setBackgroundColor(hex: int, alpha: float64 = 1.0): GameObject {
     this.textBgColor = colorFromHexA(hex, alpha);
     return this;
   }
@@ -792,18 +850,24 @@ export class GameObject {
   }
 
   // --- Texture & Animation ---
-  setTexture(key: string, frame: string): GameObject {
+  setTexture(key: string, frame: string = "__BASE"): GameObject {
     this.textureKey = key;
     this.frameName = frame.length > 0 ? frame : "__BASE";
     return this;
   }
 
-  setFrame(frame: string): GameObject {
+  setFrame(frame: string = "__BASE"): GameObject {
     this.frameName = frame.length > 0 ? frame : "__BASE";
     return this;
   }
 
-  play(animKey: string, ignoreIfPlaying: bool, mgr: AnimationManager): GameObject {
+  play(animKey: string, ignoreIfPlaying: bool = false): GameObject {
+    const mgr = this.animMgr;
+    if (mgr === null) { return this; }
+    return this.playWith(animKey, ignoreIfPlaying, mgr);
+  }
+
+  playWith(animKey: string, ignoreIfPlaying: bool, mgr: AnimationManager): GameObject {
     const existing = this.anims;
     const activeSt = existing !== null ? existing : new AnimationState();
     if (existing === null) {
@@ -817,9 +881,133 @@ export class GameObject {
     return this;
   }
 
+  stopAnim(): GameObject {
+    const existing = this.anims;
+    if (existing !== null) {
+      existing.stop();
+    }
+    return this;
+  }
+
+  // --- Arcade Physics Convenience Methods ---
+  setVelocity(vx: float64, vy: float64 = 0.0): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setVelocity(vx, vy); }
+    return this;
+  }
+
+  setVelocityX(vx: float64): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setVelocityX(vx); }
+    return this;
+  }
+
+  setVelocityY(vy: float64): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setVelocityY(vy); }
+    return this;
+  }
+
+  setAcceleration(ax: float64, ay: float64 = 0.0): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setAcceleration(ax, ay); }
+    return this;
+  }
+
+  setDrag(dx: float64, dy: float64 = 0.0): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setDrag(dx, dy); }
+    return this;
+  }
+
+  setMaxVelocity(mx: float64, my: float64 = 0.0): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setMaxVelocity(mx, my); }
+    return this;
+  }
+
+  setBounce(bx: float64, by: float64 = -999999.0): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setBounce(bx, by < -999998.0 ? bx : by); }
+    return this;
+  }
+
+  setGravityY(gy: float64): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setGravityY(gy); }
+    return this;
+  }
+
+  setCollideWorldBounds(v: bool = true): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setCollideWorldBounds(v); }
+    return this;
+  }
+
+  setImmovable(v: bool = true): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setImmovable(v); }
+    return this;
+  }
+
+  setBodySize(w: float64, h: float64): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setSize(w, h); }
+    return this;
+  }
+
+  setBodyOffset(ox: float64, oy: float64): GameObject {
+    const b = this.body;
+    if (b !== null) { b.setOffset(ox, oy); }
+    return this;
+  }
+
+  disableBody(disableGameObject: bool = false, hideGameObject: bool = false): GameObject {
+    const bRaw = this.body;
+    if (bRaw !== null) {
+      const b: ArcadeBody = bRaw;
+      b.enable = false;
+    }
+    if (disableGameObject) { this.active = false; }
+    if (hideGameObject) { this.visible = false; }
+    return this;
+  }
+
+  enableBody(reset: bool = false, x: float64 = 0.0, y: float64 = 0.0, enableGameObject: bool = true, showGameObject: bool = true): GameObject {
+    if (reset) {
+      this.x = x;
+      this.y = y;
+    }
+    const bRaw = this.body;
+    if (bRaw !== null) {
+      const b: ArcadeBody = bRaw;
+      b.enable = true;
+      if (reset) { b.velocity.set(0.0, 0.0); }
+    }
+    if (enableGameObject) { this.active = true; }
+    if (showGameObject) { this.visible = true; }
+    return this;
+  }
+
+  refreshBody(): GameObject {
+    const bRaw = this.body;
+    if (bRaw !== null) {
+      const b: ArcadeBody = bRaw;
+      b.setSize(this.displayWidth(), this.displayHeight());
+    }
+    return this;
+  }
+
   // --- Container / Layer ---
   add(child: GameObject): GameObject {
     this.children.push(child);
+    return this;
+  }
+
+  addMultiple(items: GameObject[]): GameObject {
+    for (let i = 0; i < items.length; i++) {
+      this.children.push(items[i]);
+    }
     return this;
   }
 
@@ -834,17 +1022,53 @@ export class GameObject {
     return this;
   }
 
+  removeAll(destroyChildren: bool = false): GameObject {
+    if (destroyChildren) {
+      for (let i = 0; i < this.children.length; i++) {
+        this.children[i].destroy();
+      }
+    }
+    this.children = [];
+    return this;
+  }
+
   // --- Input & Events ---
   setInteractive(): GameObject { this.interactive = true; return this; }
   disableInteractive(): GameObject { this.interactive = false; return this; }
   on(event: string, fn: (arg: string) => void): GameObject { this.events.on(event, fn); return this; }
-  emit(event: string, arg: string): bool { return this.events.emit(event, arg); }
+  once(event: string, fn: (arg: string) => void): GameObject { this.events.once(event, fn); return this; }
+  off(event: string): GameObject { this.events.off(event); return this; }
+  emit(event: string, arg: string = ""): bool { return this.events.emit(event, arg); }
 
   displayWidth(): float64 { return Math.abs(this.width * this.scaleX); }
   displayHeight(): float64 { return Math.abs(this.height * this.scaleY); }
 
   getTopLeftX(): float64 { return this.x - this.width * this.scaleX * this.originX; }
   getTopLeftY(): float64 { return this.y - this.height * this.scaleY * this.originY; }
+
+  getBounds(): GeomRectangle {
+    return new GeomRectangle(this.getTopLeftX(), this.getTopLeftY(), this.displayWidth(), this.displayHeight());
+  }
+
+  getCenter(): Vector2 {
+    return new Vector2(this.getTopLeftX() + this.displayWidth() * 0.5, this.getTopLeftY() + this.displayHeight() * 0.5);
+  }
+
+  getTopLeft(): Vector2 {
+    return new Vector2(this.getTopLeftX(), this.getTopLeftY());
+  }
+
+  getTopRight(): Vector2 {
+    return new Vector2(this.getTopLeftX() + this.displayWidth(), this.getTopLeftY());
+  }
+
+  getBottomLeft(): Vector2 {
+    return new Vector2(this.getTopLeftX(), this.getTopLeftY() + this.displayHeight());
+  }
+
+  getBottomRight(): Vector2 {
+    return new Vector2(this.getTopLeftX() + this.displayWidth(), this.getTopLeftY() + this.displayHeight());
+  }
 
   hitContains(px: float64, py: float64): bool {
     const lx = this.getTopLeftX();
@@ -904,7 +1128,7 @@ export class Group {
     return this.children.length;
   }
 
-  clear(destroyChildren: bool): void {
+  clear(destroyChildren: bool = false): void {
     if (destroyChildren) {
       for (let i = 0; i < this.children.length; i++) {
         this.children[i].destroy();
@@ -921,22 +1145,141 @@ export class Group {
 }
 
 // =========================================================================
-// GameObjectFactory (scene.add)
+// DisplayList (scene.children)
 // =========================================================================
-export class GameObjectFactory {
-  displayList: GameObject[] = [];
-  textures: TextureManager;
+export class DisplayList {
+  list: GameObject[] = [];
 
-  constructor(textures: TextureManager) {
-    this.textures = textures;
+  length(): int {
+    return this.list.length;
   }
 
-  existing(obj: GameObject): GameObject {
-    this.displayList.push(obj);
+  count(): int {
+    return this.list.length;
+  }
+
+  add(obj: GameObject): GameObject {
+    this.list.push(obj);
     return obj;
   }
 
-  image(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+  exists(obj: GameObject): bool {
+    for (let i = 0; i < this.list.length; i++) {
+      if (this.list[i] === obj) { return true; }
+    }
+    return false;
+  }
+
+  remove(obj: GameObject): void {
+    const kept: GameObject[] = [];
+    for (let i = 0; i < this.list.length; i++) {
+      if (this.list[i] !== obj) {
+        kept.push(this.list[i]);
+      }
+    }
+    this.list = kept;
+  }
+
+  removeAll(destroyChildren: bool = false): void {
+    if (destroyChildren) {
+      for (let i = 0; i < this.list.length; i++) {
+        this.list[i].destroy();
+      }
+    }
+    this.list = [];
+  }
+
+  getByName(name: string): GameObject? {
+    for (let i = 0; i < this.list.length; i++) {
+      if (this.list[i].name === name) { return this.list[i]; }
+    }
+    return null;
+  }
+
+  getAll(): GameObject[] {
+    const out: GameObject[] = [];
+    for (let i = 0; i < this.list.length; i++) {
+      out.push(this.list[i]);
+    }
+    return out;
+  }
+
+  indexOf(obj: GameObject): int {
+    for (let i = 0; i < this.list.length; i++) {
+      if (this.list[i] === obj) { return i; }
+    }
+    return -1;
+  }
+
+  bringToTop(obj: GameObject): GameObject {
+    const idx = this.indexOf(obj);
+    if (idx < 0 || idx === this.list.length - 1) { return obj; }
+    this.remove(obj);
+    this.list.push(obj);
+    return obj;
+  }
+
+  sendToBack(obj: GameObject): GameObject {
+    const idx = this.indexOf(obj);
+    if (idx <= 0) { return obj; }
+    const next: GameObject[] = [obj];
+    for (let i = 0; i < this.list.length; i++) {
+      if (this.list[i] !== obj) {
+        next.push(this.list[i]);
+      }
+    }
+    this.list = next;
+    return obj;
+  }
+
+  moveUp(obj: GameObject): GameObject {
+    const idx = this.indexOf(obj);
+    if (idx < 0 || idx + 1 >= this.list.length) { return obj; }
+    const tmp = this.list[idx + 1];
+    this.list[idx + 1] = obj;
+    this.list[idx] = tmp;
+    return obj;
+  }
+
+  moveDown(obj: GameObject): GameObject {
+    const idx = this.indexOf(obj);
+    if (idx <= 0) { return obj; }
+    const tmp = this.list[idx - 1];
+    this.list[idx - 1] = obj;
+    this.list[idx] = tmp;
+    return obj;
+  }
+
+  swap(a: GameObject, b: GameObject): void {
+    const ia = this.indexOf(a);
+    const ib = this.indexOf(b);
+    if (ia < 0 || ib < 0 || ia === ib) { return; }
+    this.list[ia] = b;
+    this.list[ib] = a;
+  }
+}
+
+// =========================================================================
+// GameObjectFactory (scene.add) & GameObjectCreator (scene.make)
+// =========================================================================
+export class GameObjectFactory {
+  children: DisplayList;
+  textures: TextureManager;
+  anims: AnimationManager;
+
+  constructor(textures: TextureManager, anims: AnimationManager, children: DisplayList) {
+    this.textures = textures;
+    this.anims = anims;
+    this.children = children;
+  }
+
+  existing(obj: GameObject): GameObject {
+    obj.animMgr = this.anims;
+    this.children.add(obj);
+    return obj;
+  }
+
+  image(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
     const tex = this.textures.get(textureKey);
     const fr = tex.get(frame.length > 0 ? frame : "__BASE");
     const obj = new GameObject("Image", x, y);
@@ -947,14 +1290,14 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  sprite(x: float64, y: float64, textureKey: string, frame: string): GameObject {
+  sprite(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
     const obj = this.image(x, y, textureKey, frame);
     obj.type = "Sprite";
     obj.anims = new AnimationState();
     return obj;
   }
 
-  text(x: float64, y: float64, content: string, fontSizePx: float64, hexColor: int): GameObject {
+  text(x: float64, y: float64, content: string, fontSizePx: float64 = 14.0, hexColor: int = 0xffffff): GameObject {
     const obj = new GameObject("Text", x, y);
     obj.setOrigin(0.0, 0.0);
     obj.textColor = colorFromHex(hexColor);
@@ -963,7 +1306,13 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  tileSprite(x: float64, y: float64, w: float64, h: float64, textureKey: string, frame: string): GameObject {
+  bitmapText(x: float64, y: float64, content: string, fontSizePx: float64 = 14.0, hexColor: int = 0xffffff): GameObject {
+    const obj = this.text(x, y, content, fontSizePx, hexColor);
+    obj.type = "BitmapText";
+    return obj;
+  }
+
+  tileSprite(x: float64, y: float64, w: float64, h: float64, textureKey: string, frame: string = "__BASE"): GameObject {
     const obj = new GameObject("TileSprite", x, y);
     obj.textureKey = textureKey;
     obj.frameName = frame.length > 0 ? frame : "__BASE";
@@ -973,7 +1322,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  nineSlice(x: float64, y: float64, textureKey: string, w: float64, h: float64, leftW: float64, rightW: float64, topH: float64, bottomH: float64): GameObject {
+  nineSlice(x: float64, y: float64, textureKey: string, w: float64, h: float64, leftW: float64 = 8.0, rightW: float64 = 8.0, topH: float64 = 8.0, bottomH: float64 = 8.0): GameObject {
     const obj = new GameObject("NineSlice", x, y);
     obj.textureKey = textureKey;
     obj.width = w;
@@ -987,7 +1336,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  rectangle(x: float64, y: float64, w: float64, h: float64, hexFill: int, alpha: float64): GameObject {
+  rectangle(x: float64, y: float64, w: float64, h: float64, hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
     const obj = new GameObject("Rectangle", x, y);
     obj.width = w;
     obj.height = h;
@@ -995,7 +1344,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  circle(x: float64, y: float64, radius: float64, hexFill: int, alpha: float64): GameObject {
+  circle(x: float64, y: float64, radius: float64, hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
     const obj = new GameObject("Circle", x, y);
     obj.width = radius * 2.0;
     obj.height = radius * 2.0;
@@ -1003,7 +1352,34 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  line(x1: float64, y1: float64, x2: float64, y2: float64, width: float64, hexColor: int): GameObject {
+  arc(x: float64, y: float64, radius: float64, startDeg: float64 = 0.0, endDeg: float64 = 360.0, hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
+    const obj = new GameObject("Arc", x, y);
+    obj.width = radius * 2.0;
+    obj.height = radius * 2.0;
+    obj.arcStartDeg = startDeg;
+    obj.arcEndDeg = endDeg;
+    obj.setFillStyle(hexFill, alpha);
+    return this.existing(obj);
+  }
+
+  ellipse(x: float64, y: float64, w: float64, h: float64, hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
+    const obj = new GameObject("Ellipse", x, y);
+    obj.width = w;
+    obj.height = h;
+    obj.setFillStyle(hexFill, alpha);
+    return this.existing(obj);
+  }
+
+  triangle(x: float64, y: float64, x1: float64, y1: float64, x2: float64, y2: float64, x3: float64, y3: float64, hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
+    const obj = new GameObject("Triangle", x, y);
+    obj.triX1 = x1; obj.triY1 = y1;
+    obj.triX2 = x2; obj.triY2 = y2;
+    obj.triX3 = x3; obj.triY3 = y3;
+    obj.setFillStyle(hexFill, alpha);
+    return this.existing(obj);
+  }
+
+  line(x1: float64, y1: float64, x2: float64, y2: float64, width: float64 = 1.0, hexColor: int = 0xffffff): GameObject {
     const obj = new GameObject("Line", x1, y1);
     obj.lineEndX = x2;
     obj.lineEndY = y2;
@@ -1013,7 +1389,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  star(x: float64, y: float64, points: int, outerRadius: float64, hexFill: int): GameObject {
+  star(x: float64, y: float64, points: int = 5, outerRadius: float64 = 16.0, hexFill: int = 0xffffff): GameObject {
     const key = `__star_${points}_${floorInt(outerRadius)}_${hexFill}`;
     if (!this.textures.exists(key)) {
       this.textures.createStarTexture(key, floorInt(outerRadius * 2.0), points, colorFromHex(hexFill));
@@ -1023,10 +1399,17 @@ export class GameObjectFactory {
     return obj;
   }
 
-  polygon(x: float64, y: float64, points: Vector2[], hexFill: int, alpha: float64): GameObject {
+  polygon(x: float64, y: float64, points: Vector2[], hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
     const obj = new GameObject("Polygon", x, y);
     obj.polygonPoints = points;
     obj.setFillStyle(hexFill, alpha);
+    return this.existing(obj);
+  }
+
+  zone(x: float64, y: float64, w: float64 = 1.0, h: float64 = 1.0): GameObject {
+    const obj = new GameObject("Zone", x, y);
+    obj.width = w;
+    obj.height = h;
     return this.existing(obj);
   }
 
@@ -1037,7 +1420,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  container(x: float64, y: float64): GameObject {
+  container(x: float64 = 0.0, y: float64 = 0.0): GameObject {
     const obj = new GameObject("Container", x, y);
     obj.setOrigin(0.0, 0.0);
     return this.existing(obj);
@@ -1049,7 +1432,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  particles(x: float64, y: float64, hexTint: int): GameObject {
+  particles(x: float64, y: float64, hexTint: int = 0xffe066): GameObject {
     const obj = new GameObject("Particles", x, y);
     const pd = new ParticleData();
     pd.tint = colorFromHex(hexTint);
@@ -1067,8 +1450,14 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  // --- Phaser 4 New Game Objects ---
-  gradient(x: float64, y: float64, w: float64, h: float64, shape: int): GameObject {
+  dynamicTexture(x: float64, y: float64, w: int, h: int, key: string): GameObject {
+    const obj = this.renderTexture(x, y, w, h, key);
+    obj.type = "DynamicTexture";
+    return obj;
+  }
+
+  // --- Phaser 4-style New Game Objects ---
+  gradient(x: float64, y: float64, w: float64, h: float64, shape: int = GRADIENT_LINEAR): GameObject {
     const obj = new GameObject("Gradient", x, y);
     obj.width = w;
     obj.height = h;
@@ -1079,7 +1468,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  noise(x: float64, y: float64, w: float64, h: float64, mode: int): GameObject {
+  noise(x: float64, y: float64, w: float64, h: float64, mode: int = NOISE_SIMPLEX_2D): GameObject {
     const obj = new GameObject("Noise", x, y);
     obj.width = w;
     obj.height = h;
@@ -1099,7 +1488,7 @@ export class GameObjectFactory {
     return this.existing(obj);
   }
 
-  tilemapGPULayer(data: TilemapGpuData, x: float64, y: float64): GameObject {
+  tilemapGPULayer(data: TilemapGpuData, x: float64 = 0.0, y: float64 = 0.0): GameObject {
     const obj = new GameObject("TilemapGPULayer", x, y);
     obj.setOrigin(0.0, 0.0);
     obj.width = (data.mapWidth * data.tileWidth) * 1.0;
@@ -1140,19 +1529,78 @@ export class GameObjectFactory {
   }
 
   remove(obj: GameObject): void {
-    const kept: GameObject[] = [];
-    for (let i = 0; i < this.displayList.length; i++) {
-      if (this.displayList[i] !== obj) {
-        kept.push(this.displayList[i]);
-      }
-    }
-    this.displayList = kept;
+    this.children.remove(obj);
   }
 
   clear(): void {
-    for (let i = 0; i < this.displayList.length; i++) {
-      this.displayList[i].destroy();
-    }
-    this.displayList = [];
+    this.children.removeAll(true);
+  }
+}
+
+export class GameObjectCreator {
+  textures: TextureManager;
+  anims: AnimationManager;
+
+  constructor(textures: TextureManager, anims: AnimationManager) {
+    this.textures = textures;
+    this.anims = anims;
+  }
+
+  image(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
+    const tex = this.textures.get(textureKey);
+    const fr = tex.get(frame.length > 0 ? frame : "__BASE");
+    const obj = new GameObject("Image", x, y);
+    obj.textureKey = textureKey;
+    obj.frameName = frame.length > 0 ? frame : "__BASE";
+    obj.width = fr.width * 1.0;
+    obj.height = fr.height * 1.0;
+    obj.animMgr = this.anims;
+    return obj;
+  }
+
+  sprite(x: float64, y: float64, textureKey: string, frame: string = "__BASE"): GameObject {
+    const obj = this.image(x, y, textureKey, frame);
+    obj.type = "Sprite";
+    obj.anims = new AnimationState();
+    return obj;
+  }
+
+  text(x: float64, y: float64, content: string, fontSizePx: float64 = 14.0, hexColor: int = 0xffffff): GameObject {
+    const obj = new GameObject("Text", x, y);
+    obj.setOrigin(0.0, 0.0);
+    obj.textColor = colorFromHex(hexColor);
+    obj.fontScale = fontSizePx > 0.0 ? (fontSizePx / 7.0) : 1.5;
+    obj.setText(content);
+    obj.animMgr = this.anims;
+    return obj;
+  }
+
+  rectangle(x: float64, y: float64, w: float64, h: float64, hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
+    const obj = new GameObject("Rectangle", x, y);
+    obj.width = w;
+    obj.height = h;
+    obj.setFillStyle(hexFill, alpha);
+    return obj;
+  }
+
+  circle(x: float64, y: float64, radius: float64, hexFill: int = 0xffffff, alpha: float64 = 1.0): GameObject {
+    const obj = new GameObject("Circle", x, y);
+    obj.width = radius * 2.0;
+    obj.height = radius * 2.0;
+    obj.setFillStyle(hexFill, alpha);
+    return obj;
+  }
+
+  graphics(): GameObject {
+    const obj = new GameObject("Graphics", 0.0, 0.0);
+    obj.setOrigin(0.0, 0.0);
+    obj.graphics = new GraphicsData();
+    return obj;
+  }
+
+  container(x: float64 = 0.0, y: float64 = 0.0): GameObject {
+    const obj = new GameObject("Container", x, y);
+    obj.setOrigin(0.0, 0.0);
+    return obj;
   }
 }

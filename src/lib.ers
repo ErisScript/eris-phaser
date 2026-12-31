@@ -1,8 +1,8 @@
-// eris-phaser — Phaser 4-compatible 2D game engine for ErisScript powered by eris-wgpu (WebGPU).
+// eris-phaser — Phaser 4-style 2D game engine for ErisScript powered by eris-wgpu (WebGPU).
 // Zero C code, zero unsafe blocks.
 
-export const ERIS_PHASER_VERSION: string = "0.1.0";
-export const PHASER_COMPAT_VERSION: string = "4.3.0";
+export const ERIS_PHASER_VERSION: string = "0.2.0";
+export const PHASER_STYLE_VERSION: string = "4.3.0";
 
 export { writePngRgba, decodePngRgba } from "./png.ers";
 
@@ -136,7 +136,9 @@ export {
   TileSpriteData,
   GameObject,
   Group,
+  DisplayList,
   GameObjectFactory,
+  GameObjectCreator,
 } from "./gameobjects.ers";
 
 export {
@@ -174,6 +176,7 @@ export {
   TimerEvent,
   Clock,
   encodeWav16,
+  decodeWav16,
   synthTone,
   synthJump,
   synthCoin,
@@ -195,8 +198,18 @@ export {
 } from "./input_time_audio.ers";
 
 export {
+  CacheManager,
+  parseCsvTilemap,
+  parseTiledJsonTilemap,
+  LoadItem,
+  LoaderPlugin,
+} from "./loader_cache.ers";
+
+export {
+  ScaleManager,
   Scene,
   SceneManager,
+  ScenePlugin,
   GameConfig,
   WgpuRenderer,
   Game,

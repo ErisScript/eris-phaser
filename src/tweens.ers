@@ -1,4 +1,4 @@
-// eris-phaser/src/tweens.ers — Phaser 4 Tween, Timeline, and TweenManager.
+// eris-phaser/src/tweens.ers — Phaser 4-style Tween, Timeline, and TweenManager.
 
 import { clamp01, linear, resolveEase } from "./math.ers";
 import { GameObject } from "./gameobjects.ers";
@@ -18,6 +18,7 @@ export class Tween {
 
   elapsedMs: float64 = 0.0;
   started: bool = false;
+  paused: bool = false;
   inReverse: bool = false;
   holdTimerMs: float64 = 0.0;
   repeatLeft: int = 0;
@@ -31,10 +32,10 @@ export class Tween {
     target: GameObject?,
     prop: string,
     toVal: float64,
-    durationMs: float64,
-    ease: string,
-    yoyo: bool,
-    repeat: int
+    durationMs: float64 = 1000.0,
+    ease: string = "Linear",
+    yoyo: bool = false,
+    repeat: int = 0
   ) {
     this.target = target;
     this.prop = prop;
@@ -50,6 +51,8 @@ export class Tween {
     }
   }
 
+  pause(): Tween { this.paused = true; return this; }
+  resume(): Tween { this.paused = false; return this; }
   setDelay(ms: float64): Tween { this.delayMs = ms > 0.0 ? ms : 0.0; return this; }
   setHold(ms: float64): Tween { this.holdMs = ms > 0.0 ? ms : 0.0; return this; }
   setFrom(v: float64): Tween { this.fromVal = v; this.currentVal = v; return this; }
@@ -83,7 +86,7 @@ export class Tween {
   }
 
   update(deltaMs: float64): void {
-    if (this.complete) { return; }
+    if (this.complete || this.paused) { return; }
     if (!this.started) {
       this.delayMs = this.delayMs - deltaMs;
       if (this.delayMs > 0.0) { return; }
@@ -197,19 +200,24 @@ export class Timeline {
 export class TweenManager {
   tweens: Tween[] = [];
   timelines: Timeline[] = [];
+  paused: bool = false;
 
   add(
     target: GameObject,
     prop: string,
     toVal: float64,
-    durationMs: float64,
-    ease: string,
-    yoyo: bool,
-    repeat: int
+    durationMs: float64 = 1000.0,
+    ease: string = "Linear",
+    yoyo: bool = false,
+    repeat: int = 0
   ): Tween {
     const tw = new Tween(target, prop, toVal, durationMs, ease, yoyo, repeat);
     this.tweens.push(tw);
     return tw;
+  }
+
+  addTo(target: GameObject, prop: string, toVal: float64, durationMs: float64 = 1000.0, ease: string = "Linear"): Tween {
+    return this.add(target, prop, toVal, durationMs, ease, false, 0);
   }
 
   addCounter(fromVal: float64, toVal: float64, durationMs: float64, ease: string, onUpdate: (val: float64) => void): Tween {
@@ -226,12 +234,47 @@ export class TweenManager {
     return tl;
   }
 
+  pauseAll(): void {
+    this.paused = true;
+  }
+
+  resumeAll(): void {
+    this.paused = false;
+  }
+
+  killAll(): void {
+    for (let i = 0; i < this.tweens.length; i++) {
+      this.tweens[i].stop();
+    }
+    this.tweens = [];
+    this.timelines = [];
+  }
+
   killTweensOf(target: GameObject): void {
     for (let i = 0; i < this.tweens.length; i++) {
       if (this.tweens[i].target === target) {
         this.tweens[i].stop();
       }
     }
+  }
+
+  isTweening(target: GameObject): bool {
+    for (let i = 0; i < this.tweens.length; i++) {
+      const tw = this.tweens[i];
+      if (!tw.complete && tw.target === target) { return true; }
+    }
+    return false;
+  }
+
+  getTweensOf(target: GameObject): Tween[] {
+    const out: Tween[] = [];
+    for (let i = 0; i < this.tweens.length; i++) {
+      const tw = this.tweens[i];
+      if (!tw.complete && tw.target === target) {
+        out.push(tw);
+      }
+    }
+    return out;
   }
 
   activeCount(): int {
@@ -243,6 +286,7 @@ export class TweenManager {
   }
 
   update(deltaMs: float64): void {
+    if (this.paused) { return; }
     const kept: Tween[] = [];
     for (let i = 0; i < this.tweens.length; i++) {
       const tw = this.tweens[i];
